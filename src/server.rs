@@ -123,6 +123,7 @@ pub fn run_hub() -> Result<(), String> {
     let reload_board = Arc::clone(&board);
     std::thread::spawn(move || {
         let remote_refreshing = Arc::new(AtomicBool::new(false));
+        let state_syncing = Arc::new(AtomicBool::new(false));
         let mut tick: u64 = 0;
         loop {
             std::thread::sleep(BOARD_RELOAD_TICK);
@@ -149,6 +150,27 @@ pub fn run_hub() -> Result<(), String> {
                         flag.store(false, Ordering::SeqCst);
                     });
                 }
+            }
+
+            if tick.is_multiple_of(4)
+                && state_syncing
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
+                let bg_board = Arc::clone(&reload_board);
+                let flag = Arc::clone(&state_syncing);
+                std::thread::spawn(move || {
+                    let reports = board::state_sync::sync_all_state_repos(&bg_board);
+                    if reports.iter().any(|r| r.pulled > 0 || r.pushed > 0) {
+                        bg_board.check_hot_reload();
+                    }
+                    for rep in &reports {
+                        if rep.pushed > 0 {
+                            board::state_sync::poke_peer_machines(&bg_board, &rep.workspace_id);
+                        }
+                    }
+                    flag.store(false, Ordering::SeqCst);
+                });
             }
         }
     });
@@ -380,6 +402,288 @@ fn validate_remote_text(raw: &str, label: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+fn validate_remote_terminal(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':'))
+        || !trimmed.chars().any(|c| c.is_ascii_alphanumeric())
+    {
+        return Err(format!(
+            "invalid terminal {raw:?} (allowed: A-Z, a-z, 0-9, ., _, -, :; no leading -)"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn build_remote_move_args(
+    remote_ws_id: &str,
+    card_id: &str,
+    to_col: &str,
+    actor: Actor,
+) -> Result<Vec<String>, String> {
+    let safe_card = validate_cli_id(card_id, "card_id")?;
+    let safe_col = validate_cli_id(to_col, "to_col")?;
+    Ok(vec![
+        "move".into(),
+        remote_ws_id.to_string(),
+        safe_card,
+        safe_col,
+        format!("--actor={}", actor_str(actor)),
+    ])
+}
+
+fn build_remote_revalidate_args(
+    remote_ws_id: &str,
+    card_id: &str,
+    head_sha: Option<&str>,
+    evidence: Option<&[EvidenceBadge]>,
+    summary: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let safe_card = validate_cli_id(card_id, "card_id")?;
+    let mut cli = vec!["revalidate".into(), remote_ws_id.to_string(), safe_card];
+    if let Some(sha) = head_sha.map(str::trim).filter(|x| !x.is_empty()) {
+        cli.push(format!("--sha={}", validate_cli_id(sha, "head_sha")?));
+    }
+    if let Some(sum) = summary.map(str::trim).filter(|x| !x.is_empty()) {
+        cli.push(format!(
+            "--summary={}",
+            validate_remote_text(sum, "summary")?
+        ));
+    }
+    if let Some(ev) = evidence {
+        let payload =
+            serde_json::to_string(ev).map_err(|e| format!("failed to serialize evidence: {e}"))?;
+        cli.push(format!("--evidence={payload}"));
+    }
+    Ok(cli)
+}
+
+fn build_remote_link_terminal_args(
+    remote_ws_id: &str,
+    card_id: &str,
+    terminal: &str,
+    track_label: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let safe_card = validate_cli_id(card_id, "card_id")?;
+    let safe_term = validate_remote_terminal(terminal)?;
+    let mut cli = vec![
+        "link-terminal".into(),
+        remote_ws_id.to_string(),
+        safe_card,
+        safe_term,
+    ];
+    if let Some(track) = track_label.map(str::trim).filter(|x| !x.is_empty()) {
+        cli.push(format!(
+            "--track={}",
+            validate_remote_text(track, "track_label")?
+        ));
+    }
+    Ok(cli)
+}
+
+fn build_remote_run_args(
+    remote_ws_id: &str,
+    card_id: &str,
+    tool: &str,
+    machine_opt: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let safe_card = validate_cli_id(card_id, "card_id")?;
+    let safe_tool = validate_cli_id(tool, "tool")?;
+    let mut cli = vec![
+        "run".into(),
+        remote_ws_id.to_string(),
+        safe_card,
+        format!("--tool={safe_tool}"),
+    ];
+    if let Some(m) = machine_opt.map(str::trim).filter(|x| !x.is_empty()) {
+        cli.push(format!("--machine={}", machine::validate_machine_name(m)?));
+    }
+    Ok(cli)
+}
+
+fn build_remote_report_args(
+    remote_ws_id: &str,
+    card_id: &str,
+    report: &WorkerReport,
+) -> Result<Vec<String>, String> {
+    let safe_card = validate_cli_id(card_id, "card_id")?;
+    let verdict = match report.verdict.trim().to_ascii_lowercase().as_str() {
+        "pass" => "pass",
+        "fail" => "fail",
+        other => return Err(format!("invalid verdict {other:?} (expected pass|fail)")),
+    };
+    let mut cli = vec![
+        "report".into(),
+        remote_ws_id.to_string(),
+        safe_card,
+        format!("--verdict={verdict}"),
+    ];
+    if let Some(sum) = report
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+    {
+        cli.push(format!(
+            "--summary={}",
+            validate_remote_text(sum, "summary")?
+        ));
+    }
+    if let Some(sha) = report
+        .head_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+    {
+        cli.push(format!("--sha={}", validate_cli_id(sha, "head_sha")?));
+    }
+    if let Some(ev) = report.evidence.as_ref() {
+        let payload =
+            serde_json::to_string(ev).map_err(|e| format!("failed to serialize evidence: {e}"))?;
+        cli.push(format!("--evidence={payload}"));
+    }
+    if let Some(ch) = report
+        .summary_changed
+        .as_deref()
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+    {
+        cli.push(format!(
+            "--changed={}",
+            validate_remote_text(ch, "summary_changed")?
+        ));
+    }
+    if let Some(ve) = report
+        .summary_verified
+        .as_deref()
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+    {
+        cli.push(format!(
+            "--verified={}",
+            validate_remote_text(ve, "summary_verified")?
+        ));
+    }
+    if let Some(rk) = report
+        .summary_risk
+        .as_deref()
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+    {
+        cli.push(format!(
+            "--risk={}",
+            validate_remote_text(rk, "summary_risk")?
+        ));
+    }
+    Ok(cli)
+}
+
+fn build_remote_patch_args(
+    remote_ws_id: &str,
+    patch_val: &Value,
+    dry_run: bool,
+    actor: Actor,
+) -> Result<Vec<String>, String> {
+    if !patch_val.is_object() {
+        return Err("patch must be a JSON object".into());
+    }
+    let payload =
+        serde_json::to_string(patch_val).map_err(|e| format!("failed to serialize patch: {e}"))?;
+    let mut cli = vec![
+        "patch".into(),
+        remote_ws_id.to_string(),
+        payload,
+        format!("--actor={}", actor_str(actor)),
+    ];
+    if dry_run {
+        cli.push("--dry-run".into());
+    }
+    Ok(cli)
+}
+
+fn build_remote_columns_set_args(
+    remote_ws_id: &str,
+    columns: &[ColumnDef],
+    dry_run: bool,
+    actor: Actor,
+) -> Result<Vec<String>, String> {
+    let payload =
+        serde_json::to_string(columns).map_err(|e| format!("failed to serialize columns: {e}"))?;
+    let mut cli = vec![
+        "columns-set".into(),
+        remote_ws_id.to_string(),
+        payload,
+        format!("--actor={}", actor_str(actor)),
+    ];
+    if dry_run {
+        cli.push("--dry-run".into());
+    }
+    Ok(cli)
+}
+
+enum MutationTarget {
+    Local {
+        ws_id: String,
+        has_state_repo: bool,
+    },
+    Remote {
+        machine: String,
+        remote_ws_id: String,
+    },
+}
+
+fn workspace_has_state_repo(board: &BoardStore, root: &Path) -> bool {
+    let manifest_path = root.join(".flightdeck/project.json");
+    let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+        return false;
+    };
+    let Ok(manifest) = serde_json::from_str::<board::ProjectManifest>(&text) else {
+        return false;
+    };
+    let machine_cfg = machine::load_machine_from(board.machine_path());
+    board::state_sync::effective_state_repo(&manifest, &machine_cfg).is_some()
+}
+
+fn resolve_mutation_target(board: &BoardStore, ws_id: &str) -> MutationTarget {
+    if let Some((local_id, local_root)) = board.local_checkout_for_ws(ws_id) {
+        let has_state_repo = workspace_has_state_repo(board, &local_root);
+        if local_id == ws_id || has_state_repo {
+            return MutationTarget::Local {
+                ws_id: local_id,
+                has_state_repo,
+            };
+        }
+    }
+    if let Some((machine, remote_ws_id)) = board.remote_target(ws_id) {
+        return MutationTarget::Remote {
+            machine,
+            remote_ws_id,
+        };
+    }
+    MutationTarget::Local {
+        ws_id: ws_id.to_string(),
+        has_state_repo: false,
+    }
+}
+
+fn spawn_state_sync(board: &Arc<BoardStore>, ws_id: &str, poke_on_synced: bool) {
+    let bg_board = Arc::clone(board);
+    let target_ws = ws_id.to_string();
+    std::thread::spawn(move || {
+        if let Ok(report) = board::state_sync::sync_workspace_state(&bg_board, &target_ws)
+            && (report.pushed > 0 || (poke_on_synced && report.status == "synced"))
+        {
+            board::state_sync::poke_peer_machines(&bg_board, &report.workspace_id);
+        }
+    });
+}
+
 fn build_remote_create_args(
     remote_ws_id: &str,
     title: &str,
@@ -599,6 +903,78 @@ fn dispatch_act(
             Ok(context) => json!({"ok": true, "context": context}),
             Err(e) => json!({"ok": false, "error": e}),
         },
+        "board.export" => match board.export_workspace_json(&s("workspace_id")) {
+            Ok(export) => json!({"ok": true, "export": export}),
+            Err(e) => json!({"ok": false, "error": e}),
+        },
+        "board.sync_state" => {
+            let ws_opt = args["workspace_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|x| !x.is_empty());
+            if let Some(ws_id) = ws_opt {
+                let target_ws = board
+                    .local_checkout_for_ws(ws_id)
+                    .map(|(local_id, _)| local_id)
+                    .unwrap_or_else(|| ws_id.to_string());
+                match board::state_sync::sync_workspace_state(board, &target_ws) {
+                    Ok(report) => {
+                        if report.pushed > 0 {
+                            board::state_sync::poke_peer_machines(board, &report.workspace_id);
+                        }
+                        json!({
+                            "ok": true,
+                            "report": &report,
+                            "pulled": report.pulled,
+                            "pushed": report.pushed,
+                            "conflicts_rebased": report.conflicts_rebased,
+                            "note": &report.note,
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                }
+            } else {
+                let reports = board::state_sync::sync_all_state_repos(board);
+                let mut total_pulled = 0usize;
+                let mut total_pushed = 0usize;
+                let mut total_conflicts = 0usize;
+                let mut errors = 0usize;
+                for rep in &reports {
+                    total_pulled += rep.pulled;
+                    total_pushed += rep.pushed;
+                    total_conflicts += rep.conflicts_rebased;
+                    if rep.status == "error" {
+                        errors += 1;
+                    }
+                    if rep.pushed > 0 {
+                        board::state_sync::poke_peer_machines(board, &rep.workspace_id);
+                    }
+                }
+                let note = if reports.is_empty() {
+                    "No workspaces configured with state_repo".into()
+                } else if errors > 0 {
+                    format!(
+                        "Synced {} workspace(s) with {errors} error(s) ({total_pulled} pulled, {total_pushed} pushed)",
+                        reports.len()
+                    )
+                } else if total_pulled == 0 && total_pushed == 0 {
+                    format!("All {} workspace(s) up to date", reports.len())
+                } else {
+                    format!(
+                        "Synced {} workspace(s) ({total_pulled} pulled, {total_pushed} pushed)",
+                        reports.len()
+                    )
+                };
+                json!({
+                    "ok": true,
+                    "reports": reports,
+                    "pulled": total_pulled,
+                    "pushed": total_pushed,
+                    "conflicts_rebased": total_conflicts,
+                    "note": note,
+                })
+            }
+        }
         "board.init_demo" => match board.init_demo() {
             Ok(workspaces) => json!({
                 "ok": true,
@@ -615,6 +991,7 @@ fn dispatch_act(
             if args["patch"].is_null() {
                 return json!({"ok": false, "error": "patch object is required"});
             }
+            let ws_id = s("workspace_id");
             let actor = match parse_actor_arg(args) {
                 Ok(a) => a,
                 Err(e) => return json!({"ok": false, "error": e}),
@@ -624,18 +1001,45 @@ fn dispatch_act(
                 Err(e) => return json!({"ok": false, "error": format!("invalid patch: {e}")}),
             };
             let dry_run = args["dry_run"].as_bool().unwrap_or(false);
-            match board.patch_project(&s("workspace_id"), patch, dry_run, actor) {
-                Ok(manifest) => json!({
-                    "ok": true,
-                    "manifest": manifest,
-                    "dry_run": dry_run,
-                    "note": if dry_run {
-                        "Validated project patch (dry run)".into()
-                    } else {
-                        format!("Updated {}", manifest.name)
-                    },
-                }),
-                Err(e) => json!({"ok": false, "error": e}),
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = match build_remote_patch_args(
+                        &remote_ws_id,
+                        &args["patch"],
+                        dry_run,
+                        actor,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, !dry_run)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws, ..
+                } => match board.patch_project(&local_ws, patch, dry_run, actor) {
+                    Ok(manifest) => {
+                        if !dry_run
+                            && let Some((_, root)) = board.local_checkout_for_ws(&local_ws)
+                            && workspace_has_state_repo(board, &root)
+                        {
+                            spawn_state_sync(board, &local_ws, true);
+                        }
+                        json!({
+                            "ok": true,
+                            "manifest": manifest,
+                            "dry_run": dry_run,
+                            "note": if dry_run {
+                                "Validated project patch (dry run)".into()
+                            } else {
+                                format!("Updated {}", manifest.name)
+                            },
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
             }
         }
         "board.init" => {
@@ -723,35 +1127,48 @@ fn dispatch_act(
                     Err(e) => return json!({"ok": false, "error": format!("invalid scopes: {e}")}),
                 }
             };
-            if let Some((remote_machine, remote_ws_id)) = board.remote_target(&ws_id) {
-                let cli = match build_remote_create_args(
-                    &remote_ws_id,
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = match build_remote_create_args(
+                        &remote_ws_id,
+                        &title,
+                        args["col"].as_str(),
+                        args["id"].as_str(),
+                        &scopes,
+                        args["body"].as_str(),
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, true)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.create_card(
+                    &local_ws,
+                    args["id"].as_str(),
                     &title,
                     args["col"].as_str(),
-                    args["id"].as_str(),
-                    &scopes,
+                    scopes,
                     args["body"].as_str(),
                 ) {
-                    Ok(c) => c,
-                    Err(e) => return json!({"ok": false, "error": e}),
-                };
-                return proxy_remote_action(board, &remote_machine, &cli, true);
-            }
-            match board.create_card(
-                &ws_id,
-                args["id"].as_str(),
-                &title,
-                args["col"].as_str(),
-                scopes,
-                args["body"].as_str(),
-            ) {
-                Ok(card) => json!({
-                    "ok": true,
-                    "card_id": card.id,
-                    "card": card,
-                    "note": format!("Created {}", card.id),
-                }),
-                Err(e) => json!({"ok": false, "error": e}),
+                    Ok(card) => {
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        json!({
+                            "ok": true,
+                            "card_id": card.id,
+                            "card": card,
+                            "note": format!("Created {}", card.id),
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
             }
         }
         "board.create_batch" => {
@@ -763,31 +1180,44 @@ fn dispatch_act(
                 Ok(v) => v,
                 Err(e) => return json!({"ok": false, "error": format!("invalid items: {e}")}),
             };
-            if let Some((remote_machine, remote_ws_id)) = board.remote_target(&ws_id) {
-                let payload = match serde_json::to_string(&items) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        return json!({"ok": false, "error": format!("failed to serialize items: {e}")});
-                    }
-                };
-                let cli = vec!["batch".into(), remote_ws_id, payload];
-                return proxy_remote_action(board, &remote_machine, &cli, true);
-            }
-            match board.create_cards_batch(&ws_id, items) {
-                Ok(cards) => {
-                    let count = cards.len();
-                    let noun = if count == 1 { "card" } else { "cards" };
-                    json!({
-                        "ok": true,
-                        "cards": cards,
-                        "count": count,
-                        "note": format!("Created {count} {noun}"),
-                    })
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let payload = match serde_json::to_string(&items) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return json!({"ok": false, "error": format!("failed to serialize items: {e}")});
+                        }
+                    };
+                    let cli = vec!["batch".into(), remote_ws_id, payload];
+                    proxy_remote_action(board, &machine, &cli, true)
                 }
-                Err(e) => json!({"ok": false, "error": e}),
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.create_cards_batch(&local_ws, items) {
+                    Ok(cards) => {
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        let count = cards.len();
+                        let noun = if count == 1 { "card" } else { "cards" };
+                        json!({
+                            "ok": true,
+                            "cards": cards,
+                            "count": count,
+                            "note": format!("Created {count} {noun}"),
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
             }
         }
         "board.report_result" => {
+            let ws_id = s("workspace_id");
+            let card_id = s("card_id");
             let evidence = if args["evidence"].is_null() {
                 None
             } else {
@@ -824,15 +1254,35 @@ fn dispatch_act(
                 summary_verified,
                 summary_risk,
             };
-            match board.report_worker_result(&s("workspace_id"), &s("card_id"), report) {
-                Ok(card) => json!({
-                    "ok": true,
-                    "card_id": card.id,
-                    "col": card.col,
-                    "card": card,
-                    "note": format!("Reported {} for {} -> {}", verdict.trim(), card.id, card.col),
-                }),
-                Err(e) => json!({"ok": false, "error": e}),
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = match build_remote_report_args(&remote_ws_id, &card_id, &report) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, true)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.report_worker_result(&local_ws, &card_id, report) {
+                    Ok(card) => {
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        json!({
+                            "ok": true,
+                            "card_id": card.id,
+                            "col": card.col,
+                            "card": card,
+                            "note": format!("Reported {} for {} -> {}", verdict.trim(), card.id, card.col),
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
             }
         }
         "board.autopilot_set" => {
@@ -844,32 +1294,46 @@ fn dispatch_act(
                 Ok(a) => a,
                 Err(e) => return json!({"ok": false, "error": e}),
             };
-            if let Some((remote_machine, remote_ws_id)) = board.remote_target(&ws_id) {
-                let cli = vec![
-                    "autopilot".into(),
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
                     remote_ws_id,
-                    if enabled { "on" } else { "off" }.into(),
-                    "--actor".into(),
-                    actor_str(actor).into(),
-                ];
-                return proxy_remote_action(board, &remote_machine, &cli, true);
-            }
-            let patch = ProjectPatch {
-                autopilot: Some(enabled),
-                ..Default::default()
-            };
-            match board.patch_project(&ws_id, patch, false, actor) {
-                Ok(manifest) => json!({
-                    "ok": true,
-                    "autopilot": manifest.autopilot,
-                    "manifest": manifest,
-                    "note": format!(
-                        "Autopilot {} for {}",
-                        if manifest.autopilot { "ON" } else { "OFF" },
-                        manifest.name
-                    ),
-                }),
-                Err(e) => json!({"ok": false, "error": e}),
+                } => {
+                    let cli = vec![
+                        "autopilot".into(),
+                        remote_ws_id,
+                        if enabled { "on" } else { "off" }.into(),
+                        format!("--actor={}", actor_str(actor)),
+                    ];
+                    proxy_remote_action(board, &machine, &cli, true)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => {
+                    let patch = ProjectPatch {
+                        autopilot: Some(enabled),
+                        ..Default::default()
+                    };
+                    match board.patch_project(&local_ws, patch, false, actor) {
+                        Ok(manifest) => {
+                            if has_state_repo {
+                                spawn_state_sync(board, &local_ws, true);
+                            }
+                            json!({
+                                "ok": true,
+                                "autopilot": manifest.autopilot,
+                                "manifest": manifest,
+                                "note": format!(
+                                    "Autopilot {} for {}",
+                                    if manifest.autopilot { "ON" } else { "OFF" },
+                                    manifest.name
+                                ),
+                            })
+                        }
+                        Err(e) => json!({"ok": false, "error": e}),
+                    }
+                }
             }
         }
         "board.autopilot_tick" => {
@@ -878,18 +1342,26 @@ fn dispatch_act(
                 .map(str::trim)
                 .filter(|x| !x.is_empty());
             let dry_run = args["dry_run"].as_bool().unwrap_or(false);
-            if let Some(id) = ws_id
-                && let Some((remote_machine, remote_ws_id)) = board.remote_target(id)
-            {
-                let mut cli = vec!["autopilot".into(), remote_ws_id, "tick".into()];
-                if dry_run {
-                    cli.push("--dry-run".into());
+            let local_ws_owned = if let Some(id) = ws_id {
+                match resolve_mutation_target(board, id) {
+                    MutationTarget::Remote {
+                        machine,
+                        remote_ws_id,
+                    } => {
+                        let mut cli = vec!["autopilot".into(), remote_ws_id, "tick".into()];
+                        if dry_run {
+                            cli.push("--dry-run".into());
+                        }
+                        return proxy_remote_action(board, &machine, &cli, !dry_run);
+                    }
+                    MutationTarget::Local { ws_id, .. } => Some(ws_id),
                 }
-                return proxy_remote_action(board, &remote_machine, &cli, !dry_run);
-            }
+            } else {
+                None
+            };
             let cfg = machine::load_machine_from(&paths::machine_json());
             let executor = HcDispatchExecutor::from_machine(&cfg);
-            match board.autopilot_tick(ws_id, dry_run, &executor) {
+            match board.autopilot_tick(local_ws_owned.as_deref(), dry_run, &executor) {
                 Ok(plans) => {
                     let total_dispatches: usize = plans.iter().map(|p| p.dispatches.len()).sum();
                     let total_timeouts: usize = plans.iter().map(|p| p.timeouts.len()).sum();
@@ -926,65 +1398,115 @@ fn dispatch_act(
         "board.sync_gh" => {
             let ws_id = s("workspace_id");
             let dry_run = args["dry_run"].as_bool().unwrap_or(false);
-            if let Some((remote_machine, remote_ws_id)) = board.remote_target(&ws_id) {
-                let mut cli = vec!["sync-gh".into(), remote_ws_id];
-                if dry_run {
-                    cli.push("--dry-run".into());
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let mut cli = vec!["sync-gh".into(), remote_ws_id];
+                    if dry_run {
+                        cli.push("--dry-run".into());
+                    }
+                    proxy_remote_action(board, &machine, &cli, !dry_run)
                 }
-                return proxy_remote_action(board, &remote_machine, &cli, !dry_run);
-            }
-            match board.sync_workspace_gh(&ws_id, dry_run) {
-                Ok(report) => {
-                    let label = if report.repo.is_empty() {
-                        report.workspace_id.as_str()
-                    } else {
-                        report.repo.as_str()
-                    };
-                    let prefix = if dry_run { "GitHub dry run" } else { "Synced" };
-                    let note = format!(
-                        "{prefix} {label}: {} created, {} updated, {} skipped",
-                        report.created.len(),
-                        report.updated.len(),
-                        report.skipped.len(),
-                    );
-                    json!({
-                        "ok": true,
-                        "report": report,
-                        "dry_run": dry_run,
-                        "note": note,
-                    })
-                }
-                Err(e) => json!({"ok": false, "error": e}),
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.sync_workspace_gh(&local_ws, dry_run) {
+                    Ok(report) => {
+                        if !dry_run && has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        let label = if report.repo.is_empty() {
+                            report.workspace_id.as_str()
+                        } else {
+                            report.repo.as_str()
+                        };
+                        let prefix = if dry_run { "GitHub dry run" } else { "Synced" };
+                        let note = format!(
+                            "{prefix} {label}: {} created, {} updated, {} skipped",
+                            report.created.len(),
+                            report.updated.len(),
+                            report.skipped.len(),
+                        );
+                        json!({
+                            "ok": true,
+                            "report": report,
+                            "dry_run": dry_run,
+                            "note": note,
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
             }
         }
         "board.save_card" => {
+            let ws_id = s("workspace_id");
             let card: Card = match serde_json::from_value(args["card"].clone()) {
                 Ok(c) => c,
                 Err(e) => return json!({"ok": false, "error": format!("invalid card: {e}")}),
             };
-            match board.save_card(&s("workspace_id"), &card) {
-                Ok(()) => json!({
-                    "ok": true,
-                    "card_id": card.id,
-                    "note": format!("Saved {}", card.id),
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote { machine, .. } => json!({
+                    "ok": false,
+                    "error": format!("workspace {ws_id:?} is on remote machine {machine:?}")
                 }),
-                Err(e) => json!({"ok": false, "error": e}),
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.save_card(&local_ws, &card) {
+                    Ok(()) => {
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        json!({
+                            "ok": true,
+                            "card_id": card.id,
+                            "note": format!("Saved {}", card.id),
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
             }
         }
         "board.move_card" => {
+            let ws_id = s("workspace_id");
+            let card_id = s("card_id");
+            let to_col = s("to_col");
             let actor = match parse_actor_arg(args) {
                 Ok(a) => a,
                 Err(e) => return json!({"ok": false, "error": e}),
             };
-            match board.move_card_as(&s("workspace_id"), &s("card_id"), &s("to_col"), actor) {
-                Ok(card) => json!({
-                    "ok": true,
-                    "card_id": card.id,
-                    "col": card.col,
-                    "card": card,
-                    "note": format!("Moved {} -> {}", card.id, card.col),
-                }),
-                Err(e) => json!({"ok": false, "error": e}),
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = match build_remote_move_args(&remote_ws_id, &card_id, &to_col, actor)
+                    {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, true)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.move_card_as(&local_ws, &card_id, &to_col, actor) {
+                    Ok(card) => {
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        json!({
+                            "ok": true,
+                            "card_id": card.id,
+                            "col": card.col,
+                            "card": card,
+                            "note": format!("Moved {} -> {}", card.id, card.col),
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
             }
         }
         "board.approve_card" => {
@@ -1005,71 +1527,99 @@ fn dispatch_act(
                 }
             };
             let run_hook = args["run_hook"].as_bool().unwrap_or(false);
-            if let Some((remote_machine, remote_ws_id)) = board.remote_target(&ws_id) {
-                let cli = match build_remote_approve_args(
-                    &remote_ws_id,
-                    &card_id,
-                    &decisions,
-                    actor,
-                    run_hook,
-                ) {
-                    Ok(c) => c,
-                    Err(e) => return json!({"ok": false, "error": e}),
-                };
-                return proxy_remote_action(board, &remote_machine, &cli, true);
-            }
-            match board.approve_card_with_hook(&ws_id, &card_id, decisions, actor, run_hook) {
-                Ok((card, hook_result)) => {
-                    let note = match &hook_result {
-                        Some(hr) => {
-                            format!("Approved {} -> {} ({})", card.id, card.col, hr.summary)
-                        }
-                        None => format!("Approved {} -> {}", card.id, card.col),
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = match build_remote_approve_args(
+                        &remote_ws_id,
+                        &card_id,
+                        &decisions,
+                        actor,
+                        run_hook,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
                     };
-                    let mut out = json!({
-                        "ok": true,
-                        "card_id": card.id,
-                        "col": card.col,
-                        "card": card,
-                        "note": note,
-                    });
-                    if let Some(hr) = hook_result
-                        && let Some(obj) = out.as_object_mut()
-                    {
-                        obj.insert(
-                            "hook_result".into(),
-                            serde_json::to_value(hr).unwrap_or(Value::Null),
-                        );
-                    }
-                    out
+                    proxy_remote_action(board, &machine, &cli, true)
                 }
-                Err(e) => json!({"ok": false, "error": e}),
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board
+                    .approve_card_with_hook(&local_ws, &card_id, decisions, actor, run_hook)
+                {
+                    Ok((card, hook_result)) => {
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        let note = match &hook_result {
+                            Some(hr) => {
+                                format!("Approved {} -> {} ({})", card.id, card.col, hr.summary)
+                            }
+                            None => format!("Approved {} -> {}", card.id, card.col),
+                        };
+                        let mut out = json!({
+                            "ok": true,
+                            "card_id": card.id,
+                            "col": card.col,
+                            "card": card,
+                            "note": note,
+                        });
+                        if let Some(hr) = hook_result
+                            && let Some(obj) = out.as_object_mut()
+                        {
+                            obj.insert(
+                                "hook_result".into(),
+                                serde_json::to_value(hr).unwrap_or(Value::Null),
+                            );
+                        }
+                        out
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
             }
         }
         "board.bounce_card" => {
             let ws_id = s("workspace_id");
             let card_id = s("card_id");
             let note = args["note"].as_str();
-            if let Some((remote_machine, remote_ws_id)) = board.remote_target(&ws_id) {
-                let cli = match build_remote_bounce_args(&remote_ws_id, &card_id, note) {
-                    Ok(c) => c,
-                    Err(e) => return json!({"ok": false, "error": e}),
-                };
-                return proxy_remote_action(board, &remote_machine, &cli, true);
-            }
-            match board.bounce_card(&ws_id, &card_id, note) {
-                Ok(card) => json!({
-                    "ok": true,
-                    "card_id": card.id,
-                    "col": card.col,
-                    "attempt_epoch": card.attempt_epoch,
-                    "card": card,
-                    "note": format!("Bounced {} -> {} (epoch {})", card.id, card.col, card.attempt_epoch),
-                }),
-                Err(e) => json!({"ok": false, "error": e}),
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = match build_remote_bounce_args(&remote_ws_id, &card_id, note) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, true)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.bounce_card(&local_ws, &card_id, note) {
+                    Ok(card) => {
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        json!({
+                            "ok": true,
+                            "card_id": card.id,
+                            "col": card.col,
+                            "attempt_epoch": card.attempt_epoch,
+                            "card": card,
+                            "note": format!("Bounced {} -> {} (epoch {})", card.id, card.col, card.attempt_epoch),
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
             }
         }
         "board.revalidate_card" => {
+            let ws_id = s("workspace_id");
+            let card_id = s("card_id");
             let evidence = if args["evidence"].is_null() {
                 None
             } else {
@@ -1081,21 +1631,44 @@ fn dispatch_act(
                 }
             };
             let head_sha = args["head_sha"].as_str().or_else(|| args["sha"].as_str());
-            match board.revalidate_card_opt(
-                &s("workspace_id"),
-                &s("card_id"),
-                head_sha,
-                evidence,
-                args["summary"].as_str(),
-            ) {
-                Ok(card) => json!({
-                    "ok": true,
-                    "card_id": card.id,
-                    "head_sha": card.head_sha,
-                    "card": card,
-                    "note": format!("Revalidated {}", card.id),
-                }),
-                Err(e) => json!({"ok": false, "error": e}),
+            let summary = args["summary"].as_str();
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = match build_remote_revalidate_args(
+                        &remote_ws_id,
+                        &card_id,
+                        head_sha,
+                        evidence.as_deref(),
+                        summary,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, true)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board
+                    .revalidate_card_opt(&local_ws, &card_id, head_sha, evidence, summary)
+                {
+                    Ok(card) => {
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        json!({
+                            "ok": true,
+                            "card_id": card.id,
+                            "head_sha": card.head_sha,
+                            "card": card,
+                            "note": format!("Revalidated {}", card.id),
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
             }
         }
         "board.resume_card" => {
@@ -1105,61 +1678,144 @@ fn dispatch_act(
                 Ok(a) => a,
                 Err(e) => return json!({"ok": false, "error": e}),
             };
-            if let Some((remote_machine, remote_ws_id)) = board.remote_target(&ws_id) {
-                let cli = match build_remote_resume_args(&remote_ws_id, &card_id, actor) {
-                    Ok(c) => c,
-                    Err(e) => return json!({"ok": false, "error": e}),
-                };
-                return proxy_remote_action(board, &remote_machine, &cli, true);
-            }
-            match board.resume_card(&ws_id, &card_id, actor) {
-                Ok(card) => json!({
-                    "ok": true,
-                    "card_id": card.id,
-                    "card": card,
-                    "note": format!("Resumed {}", card.id),
-                }),
-                Err(e) => json!({"ok": false, "error": e}),
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = match build_remote_resume_args(&remote_ws_id, &card_id, actor) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, true)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.resume_card(&local_ws, &card_id, actor) {
+                    Ok(card) => {
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        json!({
+                            "ok": true,
+                            "card_id": card.id,
+                            "card": card,
+                            "note": format!("Resumed {}", card.id),
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
             }
         }
         "board.prepare_run" => {
+            let ws_id = s("workspace_id");
+            let card_id = s("card_id");
             let tool = args["tool"]
                 .as_str()
                 .map(str::trim)
                 .filter(|x| !x.is_empty())
                 .unwrap_or("claude");
-            match board.prepare_run_agent(
-                &s("workspace_id"),
-                &s("card_id"),
-                tool,
-                args["machine"].as_str(),
-            ) {
-                Ok((card, plan)) => json!({
-                    "ok": true,
-                    "card_id": card.id,
-                    "card": card,
-                    "run": &plan,
-                    "plan": &plan,
-                    "note": format!("Prepared {tool} on {}", plan.machine),
-                }),
-                Err(e) => json!({"ok": false, "error": e}),
+            let requested_machine = args["machine"]
+                .as_str()
+                .map(str::trim)
+                .filter(|x| !x.is_empty());
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.prepare_run_agent(&local_ws, &card_id, tool, requested_machine) {
+                    Ok((card, plan)) => {
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        json!({
+                            "ok": true,
+                            "card_id": card.id,
+                            "card": card,
+                            "run": &plan,
+                            "plan": &plan,
+                            "note": format!("Prepared {tool} on {}", plan.machine),
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let machine_cfg = machine::load_machine_from(board.machine_path());
+                    let wants_local = requested_machine
+                        .is_none_or(|m| m == machine_cfg.machine_id || m == machine_cfg.hc_name);
+                    if wants_local
+                        && let Some((local_ws, _)) = board.local_checkout_for_ws(&ws_id)
+                        && let Ok((card, plan)) =
+                            board.prepare_run_agent(&local_ws, &card_id, tool, requested_machine)
+                    {
+                        return json!({
+                            "ok": true,
+                            "card_id": card.id,
+                            "card": card,
+                            "run": &plan,
+                            "plan": &plan,
+                            "note": format!("Prepared {tool} on {}", plan.machine),
+                        });
+                    }
+                    let cli = match build_remote_run_args(
+                        &remote_ws_id,
+                        &card_id,
+                        tool,
+                        requested_machine,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, true)
+                }
             }
         }
-        "board.link_terminal" => match board.link_terminal(
-            &s("workspace_id"),
-            &s("card_id"),
-            &s("terminal"),
-            args["track_label"].as_str(),
-        ) {
-            Ok(card) => json!({
-                "ok": true,
-                "card_id": card.id,
-                "card": card,
-                "note": format!("Linked terminal to {}", card.id),
-            }),
-            Err(e) => json!({"ok": false, "error": e}),
-        },
+        "board.link_terminal" => {
+            let ws_id = s("workspace_id");
+            let card_id = s("card_id");
+            let terminal = s("terminal");
+            let track_label = args["track_label"].as_str();
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = match build_remote_link_terminal_args(
+                        &remote_ws_id,
+                        &card_id,
+                        &terminal,
+                        track_label,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, true)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.link_terminal(&local_ws, &card_id, &terminal, track_label) {
+                    Ok(card) => {
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        json!({
+                            "ok": true,
+                            "card_id": card.id,
+                            "card": card,
+                            "note": format!("Linked terminal to {}", card.id),
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
+            }
+        }
         "board.save_columns" => {
+            let ws_id = s("workspace_id");
             let actor = match parse_actor_arg(args) {
                 Ok(a) => a,
                 Err(e) => return json!({"ok": false, "error": e}),
@@ -1169,18 +1825,43 @@ fn dispatch_act(
                 Err(e) => return json!({"ok": false, "error": format!("invalid columns: {e}")}),
             };
             let dry_run = args["dry_run"].as_bool().unwrap_or(false);
-            match board.save_columns_checked(&s("workspace_id"), columns, dry_run, actor) {
-                Ok(cols) => json!({
-                    "ok": true,
-                    "columns": cols,
-                    "dry_run": dry_run,
-                    "note": if dry_run {
-                        format!("Validated {} columns (dry run)", cols.len())
-                    } else {
-                        format!("Saved {} columns", cols.len())
-                    },
-                }),
-                Err(e) => json!({"ok": false, "error": e}),
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = match build_remote_columns_set_args(
+                        &remote_ws_id,
+                        &columns,
+                        dry_run,
+                        actor,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, !dry_run)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.save_columns_checked(&local_ws, columns, dry_run, actor) {
+                    Ok(cols) => {
+                        if !dry_run && has_state_repo {
+                            spawn_state_sync(board, &local_ws, true);
+                        }
+                        json!({
+                            "ok": true,
+                            "columns": cols,
+                            "dry_run": dry_run,
+                            "note": if dry_run {
+                                format!("Validated {} columns (dry run)", cols.len())
+                            } else {
+                                format!("Saved {} columns", cols.len())
+                            },
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
             }
         }
         "board.save_machine" => {
@@ -2997,6 +3678,406 @@ mod tests {
                 .unwrap_or("")
                 .contains("cannot start with '-'")
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dispatch_v05_sync_state_and_export() {
+        if std::env::var_os("FLIGHTDECK_SYNC_SUBPROC").is_none() {
+            let root = temp_dir("sync-subproc");
+            let cache = root.join("cache");
+            let cfg = root.join("config");
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::create_dir_all(&cfg).unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "server::tests::dispatch_v05_sync_state_and_export",
+                ])
+                .env("FLIGHTDECK_SYNC_SUBPROC", "1")
+                .env("FLIGHTDECK_CACHE_DIR", &cache)
+                .env("FLIGHTDECK_CONFIG_DIR", &cfg)
+                .status()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(status.success(), "sync_state subprocess test failed");
+            return;
+        }
+
+        let root = temp_dir("v05-sync-run");
+        let bare_repo = root.join("state.git");
+        let bare_init = Command::new("git")
+            .args(["init", "--bare"])
+            .arg(&bare_repo)
+            .output()
+            .unwrap();
+        assert!(bare_init.status.success(), "git init --bare failed");
+        let state_repo_url = bare_repo.to_string_lossy().into_owned();
+
+        let hub_a_root = root.join("hub-a");
+        let hub_b_root = root.join("hub-b");
+        let ws_a = root.join("checkout-a");
+        let ws_b = root.join("checkout-b");
+        for d in [&hub_a_root, &hub_b_root, &ws_a, &ws_b] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for repo in [&ws_a, &ws_b] {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["init", "-q"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["remote", "add", "origin", "git@github.com:acme/shopms.git"])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let (runner_a, board_a, _) = test_hub(&hub_a_root);
+        let (runner_b, board_b, _) = test_hub(&hub_b_root);
+        machine::set_state_repo(
+            &hub_a_root.join("machine.json"),
+            Some(state_repo_url.clone()),
+        )
+        .unwrap();
+        machine::set_state_repo(&hub_b_root.join("machine.json"), Some(state_repo_url)).unwrap();
+
+        assert_eq!(
+            dispatch(
+                &runner_a,
+                &board_a,
+                &json!({
+                    "op": "act",
+                    "action": "board.init",
+                    "args": {"dir": ws_a.to_string_lossy(), "preset": "simple", "name": "ShopMS"}
+                }),
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch(
+                &runner_b,
+                &board_b,
+                &json!({
+                    "op": "act",
+                    "action": "board.init",
+                    "args": {"dir": ws_b.to_string_lossy(), "preset": "simple", "name": "ShopMS"}
+                }),
+            )["ok"],
+            true
+        );
+
+        let created = dispatch(
+            &runner_a,
+            &board_a,
+            &json!({
+                "op": "act",
+                "action": "board.create_card",
+                "args": {
+                    "workspace_id": "shopms",
+                    "id": "SM-1",
+                    "title": "Sync checkout card",
+                    "body": "Line one\nLine two"
+                }
+            }),
+        );
+        assert_eq!(created["ok"], true);
+
+        let exp = dispatch(
+            &runner_a,
+            &board_a,
+            &json!({
+                "op": "act",
+                "action": "board.export",
+                "args": {"workspace_id": "shopms"}
+            }),
+        );
+        assert_eq!(exp["ok"], true, "export failed: {exp}");
+        assert_eq!(exp["export"]["project_key"], "github.com/acme/shopms");
+        assert_eq!(exp["export"]["cards"][0]["id"], "SM-1");
+        assert_eq!(
+            exp["export"]["cards"][0]["brief"].as_array().unwrap().len(),
+            2
+        );
+
+        let sync_a = dispatch(
+            &runner_a,
+            &board_a,
+            &json!({
+                "op": "act",
+                "action": "board.sync_state",
+                "args": {"workspace_id": "shopms"}
+            }),
+        );
+        assert_eq!(sync_a["ok"], true, "sync_a failed: {sync_a}");
+        assert_eq!(sync_a["report"]["status"], "synced");
+
+        let sync_b_all = dispatch(
+            &runner_b,
+            &board_b,
+            &json!({
+                "op": "act",
+                "action": "board.sync_state",
+                "args": {}
+            }),
+        );
+        assert_eq!(sync_b_all["ok"], true, "sync_b_all failed: {sync_b_all}");
+        assert_eq!(sync_b_all["pulled"], 1);
+        assert_eq!(sync_b_all["reports"].as_array().unwrap().len(), 1);
+
+        let exp_b = dispatch(
+            &runner_b,
+            &board_b,
+            &json!({
+                "op": "act",
+                "action": "board.export",
+                "args": {"workspace_id": "shopms"}
+            }),
+        );
+        assert_eq!(exp_b["ok"], true);
+        assert_eq!(exp_b["export"]["cards"].as_array().unwrap().len(), 1);
+        assert_eq!(exp_b["export"]["cards"][0]["id"], "SM-1");
+
+        // Unified hybrid rule: registering a bridged remote with matching project_key still routes
+        // mutations locally to the hybrid checkout rather than failing on an unreachable remote.
+        let reg_peer = dispatch(
+            &runner_a,
+            &board_a,
+            &json!({
+                "op": "act",
+                "action": "board.register_remote",
+                "args": {
+                    "machine": "unreachable-peer-test",
+                    "remote_ws_id": "shopms-peer",
+                    "remote_root": "/Users/peer/shopms",
+                    "local_id": "shopms-peer"
+                }
+            }),
+        );
+        assert_eq!(reg_peer["ok"], true);
+        let mut reg = machine::load_registry_from(board_a.registry_path());
+        for w in &mut reg.workspaces {
+            if w.id == "shopms-peer" {
+                w.project_key = Some("github.com/acme/shopms".into());
+            }
+        }
+        machine::save_registry_to(board_a.registry_path(), &reg).unwrap();
+
+        let hybrid_move = dispatch(
+            &runner_a,
+            &board_a,
+            &json!({
+                "op": "act",
+                "action": "board.move_card",
+                "args": {
+                    "workspace_id": "shopms-peer",
+                    "card_id": "SM-1",
+                    "to_col": "gate"
+                }
+            }),
+        );
+        assert_eq!(
+            hybrid_move["ok"], true,
+            "hybrid move should run locally: {hybrid_move}"
+        );
+        assert_eq!(hybrid_move["col"], "gate");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dispatch_v05_remote_proxy_builders_and_injection_rejection() {
+        let root = temp_dir("v05-remote-proxy");
+        let (runner, board, _notifier) = test_hub(&root);
+
+        assert_eq!(
+            dispatch(
+                &runner,
+                &board,
+                &json!({
+                    "op": "act",
+                    "action": "board.register_remote",
+                    "args": {
+                        "machine": "nonexistent-peer-v05",
+                        "remote_ws_id": "shopms",
+                        "remote_root": "/Users/dev/shopms",
+                        "local_id": "shopms-remote"
+                    }
+                }),
+            )["ok"],
+            true
+        );
+
+        let ok_move = build_remote_move_args("shopms", "BL-1", "review", Actor::Agent).unwrap();
+        assert_eq!(
+            ok_move,
+            vec!["move", "shopms", "BL-1", "review", "--actor=agent"]
+        );
+        assert!(build_remote_move_args("shopms", "--actor=human", "review", Actor::Agent).is_err());
+        assert!(build_remote_move_args("shopms", "BL-1", "--human", Actor::Agent).is_err());
+
+        let ok_reval = build_remote_revalidate_args(
+            "shopms",
+            "BL-1",
+            Some("deadbeef"),
+            Some(&[EvidenceBadge {
+                text: "tests ok".into(),
+                ok: true,
+            }]),
+            Some("All green"),
+        )
+        .unwrap();
+        assert_eq!(ok_reval[0], "revalidate");
+        assert_eq!(ok_reval[3], "--sha=deadbeef");
+        assert_eq!(ok_reval[4], "--summary=All green");
+        assert!(ok_reval[5].starts_with("--evidence=["));
+        assert!(build_remote_revalidate_args("shopms", "-x", None, None, None).is_err());
+        assert!(
+            build_remote_revalidate_args("shopms", "BL-1", Some("--help"), None, None).is_err()
+        );
+        assert!(
+            build_remote_revalidate_args("shopms", "BL-1", None, None, Some("--help")).is_err()
+        );
+
+        let ok_link =
+            build_remote_link_terminal_args("shopms", "BL-1", "local:t77", Some("api")).unwrap();
+        assert_eq!(
+            ok_link,
+            vec![
+                "link-terminal",
+                "shopms",
+                "BL-1",
+                "local:t77",
+                "--track=api"
+            ]
+        );
+        assert!(build_remote_link_terminal_args("shopms", "--help", "local:t77", None).is_err());
+        assert!(build_remote_link_terminal_args("shopms", "BL-1", "--track=x", None).is_err());
+        assert!(
+            build_remote_link_terminal_args("shopms", "BL-1", "local:t77", Some("--help")).is_err()
+        );
+
+        let ok_run = build_remote_run_args("shopms", "BL-1", "codex", Some("mbp-2")).unwrap();
+        assert_eq!(
+            ok_run,
+            vec!["run", "shopms", "BL-1", "--tool=codex", "--machine=mbp-2"]
+        );
+        assert!(build_remote_run_args("shopms", "--tool=x", "claude", None).is_err());
+        assert!(build_remote_run_args("shopms", "BL-1", "--machine=x", None).is_err());
+        assert!(build_remote_run_args("shopms", "BL-1", "claude", Some("--help")).is_err());
+
+        let ok_report = build_remote_report_args(
+            "shopms",
+            "BL-1",
+            &WorkerReport {
+                verdict: "pass".into(),
+                summary: Some("Done".into()),
+                head_sha: Some("abc1234".into()),
+                evidence: None,
+                summary_changed: Some("Fixed auth".into()),
+                summary_verified: Some("cargo test".into()),
+                summary_risk: Some("Low".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ok_report,
+            vec![
+                "report",
+                "shopms",
+                "BL-1",
+                "--verdict=pass",
+                "--summary=Done",
+                "--sha=abc1234",
+                "--changed=Fixed auth",
+                "--verified=cargo test",
+                "--risk=Low",
+            ]
+        );
+        assert!(
+            build_remote_report_args(
+                "shopms",
+                "BL-1",
+                &WorkerReport {
+                    verdict: "pass".into(),
+                    summary: Some("--verdict=fail".into()),
+                    head_sha: None,
+                    evidence: None,
+                    summary_changed: None,
+                    summary_verified: None,
+                    summary_risk: None,
+                }
+            )
+            .is_err()
+        );
+
+        let ok_patch =
+            build_remote_patch_args("shopms", &json!({"name": "Shop"}), true, Actor::Human)
+                .unwrap();
+        assert_eq!(
+            ok_patch,
+            vec![
+                "patch",
+                "shopms",
+                r#"{"name":"Shop"}"#,
+                "--actor=human",
+                "--dry-run"
+            ]
+        );
+
+        let cols: Vec<ColumnDef> = serde_json::from_value(json!([
+            {"id": "todo", "name": "Todo", "kind": "queue"},
+            {"id": "done", "name": "Done", "kind": "done"}
+        ]))
+        .unwrap();
+        let ok_cols = build_remote_columns_set_args("shopms", &cols, false, Actor::Human).unwrap();
+        assert_eq!(ok_cols[0], "columns-set");
+        assert_eq!(ok_cols[1], "shopms");
+        assert!(ok_cols[2].starts_with('['));
+        assert_eq!(ok_cols[3], "--actor=human");
+
+        for (action, args) in [
+            (
+                "board.move_card",
+                json!({"workspace_id": "shopms-remote", "card_id": "--actor=human", "to_col": "done"}),
+            ),
+            (
+                "board.revalidate_card",
+                json!({"workspace_id": "shopms-remote", "card_id": "BL-1", "sha": "--help"}),
+            ),
+            (
+                "board.link_terminal",
+                json!({"workspace_id": "shopms-remote", "card_id": "BL-1", "terminal": "--track=x"}),
+            ),
+            (
+                "board.prepare_run",
+                json!({"workspace_id": "shopms-remote", "card_id": "BL-1", "tool": "--help"}),
+            ),
+            (
+                "board.report_result",
+                json!({"workspace_id": "shopms-remote", "card_id": "BL-1", "verdict": "pass", "summary": "--help"}),
+            ),
+        ] {
+            let resp = dispatch(
+                &runner,
+                &board,
+                &json!({"op": "act", "action": action, "args": args}),
+            );
+            assert_eq!(
+                resp["ok"], false,
+                "expected injection rejection for {action}: {resp}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

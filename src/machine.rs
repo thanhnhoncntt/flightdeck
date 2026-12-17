@@ -57,6 +57,127 @@ pub struct WorkspaceEntry {
     pub machine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_ws_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_key: Option<String>,
+}
+
+fn is_valid_remote_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with('.')
+        && !host.ends_with('.')
+        && !host.starts_with('-')
+        && !host.contains("..")
+        && host.chars().any(|c| c.is_ascii_alphanumeric())
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
+}
+
+fn normalize_remote_path(raw: &str) -> Option<String> {
+    let without_query = raw.split(['?', '#']).next().unwrap_or("");
+    if without_query.contains('\\') {
+        return None;
+    }
+    let lowered = without_query.trim_matches('/').to_ascii_lowercase();
+    let stripped = lowered
+        .strip_suffix(".git")
+        .unwrap_or(&lowered)
+        .trim_end_matches('/');
+    if stripped.is_empty() {
+        return None;
+    }
+    let mut segments = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+        {
+            return None;
+        }
+        segments.push(seg);
+    }
+    Some(segments.join("/"))
+}
+
+/// Normalizes a git remote URL (SSH, HTTPS, or custom-port SSH) into a canonical lowercase
+/// `<host>/<path>` key with credentials, ports, `.git`, and trailing slashes stripped.
+pub fn normalize_git_remote_key(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with("~/")
+    {
+        return None;
+    }
+
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.is_empty()
+            || scheme.eq_ignore_ascii_case("file")
+            || !scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            return None;
+        }
+        let (authority, raw_path) = rest.split_once('/')?;
+        if authority.is_empty() {
+            return None;
+        }
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = if let Some(stripped) = host_port.strip_prefix('[') {
+            stripped.split(']').next().unwrap_or("")
+        } else {
+            host_port.split(':').next().unwrap_or("")
+        }
+        .to_ascii_lowercase();
+        if !is_valid_remote_host(&host) {
+            return None;
+        }
+        let path = normalize_remote_path(raw_path)?;
+        return Some(format!("{host}/{path}"));
+    }
+
+    let (left, right) = trimmed.split_once(':')?;
+    if left.is_empty() || right.is_empty() || left.contains('/') {
+        return None;
+    }
+    let host = left.rsplit('@').next().unwrap_or(left).to_ascii_lowercase();
+    if !is_valid_remote_host(&host) {
+        return None;
+    }
+    let path = normalize_remote_path(right)?;
+    Some(format!("{host}/{path}"))
+}
+
+/// Validates and persists `state_repo` in `machine.json` at `path`.
+pub fn set_state_repo(path: &Path, url: Option<String>) -> Result<MachineConfig, String> {
+    let validated = match url {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('-')
+                || trimmed
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+            {
+                return Err(format!("invalid state_repo {raw:?}"));
+            }
+            Some(trimmed.to_string())
+        }
+    };
+    let mut cfg = load_machine_from(path);
+    cfg.state_repo = validated;
+    save_machine_to(path, &cfg)?;
+    Ok(cfg)
 }
 
 /// Validates a remote machine name (`[A-Za-z0-9._-]+`, rejecting empty, `.`, `..`, or leading `-`).
@@ -241,12 +362,14 @@ mod tests {
                 root: "/tmp/bfg".into(),
                 machine: None,
                 remote_ws_id: None,
+                project_key: None,
             }],
         };
         save_registry_to(&reg_path, &reg).unwrap();
         let saved_raw = std::fs::read_to_string(&reg_path).unwrap();
         assert!(!saved_raw.contains("\"machine\""));
         assert!(!saved_raw.contains("\"remote_ws_id\""));
+        assert!(!saved_raw.contains("\"project_key\""));
         assert_eq!(load_registry_from(&reg_path), reg);
 
         let legacy = r#"{"workspaces":[{"id":"legacy","root":"/tmp/legacy"}]}"#;
@@ -295,5 +418,74 @@ mod tests {
         assert_eq!(summary["heavy_locked"], false);
         assert!(summary.get("profiles").is_none());
         assert!(!summary.to_string().contains("ghp_super_secret_token"));
+    }
+
+    #[test]
+    fn normalize_git_remote_key_and_set_state_repo() {
+        assert_eq!(
+            normalize_git_remote_key("git@github.com:Org/Repo.git").as_deref(),
+            Some("github.com/org/repo")
+        );
+        assert_eq!(
+            normalize_git_remote_key("https://github.com/Org/Repo.git").as_deref(),
+            Some("github.com/org/repo")
+        );
+        assert_eq!(
+            normalize_git_remote_key("https://user:secret@GITHUB.COM/Org/Repo/").as_deref(),
+            Some("github.com/org/repo")
+        );
+        assert_eq!(
+            normalize_git_remote_key("ssh://git@gitlab.example.com:2222/team/sub/repo.git")
+                .as_deref(),
+            Some("gitlab.example.com/team/sub/repo")
+        );
+        assert_eq!(
+            normalize_git_remote_key("git@github.com:ThanhNhonCNTT/ShopMS.GIT").as_deref(),
+            Some("github.com/thanhnhoncntt/shopms")
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "/tmp/local/repo",
+            "./relative/repo",
+            "file:///tmp/repo.git",
+            "https://github.com/",
+            "https://github.com/.git",
+            "git@:org/repo",
+            "not-a-url",
+            "https://github.com/org/../repo",
+            "https://github.com/org/repo with space",
+        ] {
+            assert_eq!(
+                normalize_git_remote_key(bad),
+                None,
+                "expected None for {bad:?}"
+            );
+        }
+
+        let root = temp_dir("state-repo");
+        let cfg_path = root.join("machine.json");
+        for bad in ["", "   ", "-evil", "git@github.com:a/b bad", "a\nb"] {
+            assert!(
+                set_state_repo(&cfg_path, Some(bad.into())).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        let saved = set_state_repo(
+            &cfg_path,
+            Some("git@github.com:thanhnhoncntt/flightdeck-state.git".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            saved.state_repo.as_deref(),
+            Some("git@github.com:thanhnhoncntt/flightdeck-state.git")
+        );
+        assert_eq!(load_machine_from(&cfg_path).state_repo, saved.state_repo);
+
+        let cleared = set_state_repo(&cfg_path, None).unwrap();
+        assert!(cleared.state_repo.is_none());
+        assert!(load_machine_from(&cfg_path).state_repo.is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

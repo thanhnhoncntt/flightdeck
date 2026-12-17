@@ -640,6 +640,7 @@ fn git_origin_url(repo_dir: &Path) -> Option<String> {
     let out = Command::new("git")
         .arg("-C")
         .arg(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .args(["remote", "get-url", "origin"])
         .output()
         .ok()?;
@@ -648,6 +649,61 @@ fn git_origin_url(repo_dir: &Path) -> Option<String> {
     }
     let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!url.is_empty()).then_some(url)
+}
+
+/// Reads the `origin` remote URL of `repo_dir` purely read-only via `git remote get-url origin`,
+/// falling back to parsing `.git/config`.
+pub(crate) fn read_origin_url(repo_dir: &Path) -> Option<String> {
+    if !repo_dir.is_dir() {
+        return None;
+    }
+    if let Some(url) = git_origin_url(repo_dir) {
+        return Some(url);
+    }
+    let (_, common_dir, _, _) = resolve_git_dirs(repo_dir)?;
+    std::fs::read_to_string(common_dir.join("config"))
+        .ok()
+        .and_then(|text| parse_git_config_origin(&text))
+}
+
+/// Reads the current git branch name and short HEAD SHA of `repo_dir` without mutating state.
+pub(crate) fn read_current_branch_and_head(repo_dir: &Path) -> (Option<String>, Option<String>) {
+    if !repo_dir.is_dir() {
+        return (None, None);
+    }
+    let branch = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            Command::new("git")
+                .arg("-C")
+                .arg(repo_dir)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty() && s != "HEAD")
+        });
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    (branch, head)
 }
 
 pub(crate) fn extract_remote_host(url: &str) -> Option<String> {

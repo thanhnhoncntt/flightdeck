@@ -30,8 +30,10 @@ const USAGE: &str = "flightdeck: lightweight Herdr App companion (Multi-Project 
                                                     install flightdeck layout + mod into Herdr app
     flightdeck app uninstall                        remove flightdeck layout + mod and switch to main
     flightdeck board detect [dir]                   inspect a local project directory read-only
-    flightdeck board schema                         print v0.4 board schema, bounds, and actor policy
+    flightdeck board schema                         print v0.5 board schema, bounds, and actor policy
     flightdeck board context <ws-id>                print compact single-workspace snapshot (no secrets)
+    flightdeck board export <ws-id>                 print full single-workspace snapshot for remote peers (no secrets)
+    flightdeck board sync-state [ws-id]             sync workspace(s) with configured private git state_repo
     flightdeck board demo [--clear]                 load or clear the isolated 4-workspace demo board
     flightdeck board init [preset] [dir] [name]     initialize & register a workspace board
     flightdeck board register <dir>                 register an existing .flightdeck workspace
@@ -73,6 +75,7 @@ const USAGE: &str = "flightdeck: lightweight Herdr App companion (Multi-Project 
                                                     commit only leased paths via a temporary git index
     flightdeck machine show                         print host-local machine.json configuration
     flightdeck machine init                         initialize ~/.config/flightdeck/machine.json
+    flightdeck machine set-state-repo <url|--clear> configure or clear the default private git state_repo
     flightdeck routines list                        list configured routines and recent runs
     flightdeck routines run <slug>                  trigger a routine immediately
     flightdeck routines stop <slug> <run-id>        stop a running or waiting routine
@@ -308,12 +311,284 @@ fn extract_profile_flag(args: &[String]) -> (Option<String>, Vec<String>) {
             };
             profile = Some(name.clone());
             i += 2;
+        } else if let Some(name) = args[i].strip_prefix("--profile=") {
+            profile = Some(name.to_string());
+            i += 1;
         } else {
             pos.push(args[i].clone());
             i += 1;
         }
     }
     (profile, pos)
+}
+
+struct ParsedReportFlags {
+    verdict: Option<String>,
+    summary: Option<String>,
+    sha: Option<String>,
+    evidence_raw: Option<String>,
+    summary_changed: Option<String>,
+    summary_verified: Option<String>,
+    summary_risk: Option<String>,
+    pos: Vec<String>,
+}
+
+fn parse_report_flags(args: &[String]) -> Result<ParsedReportFlags, String> {
+    let mut out = ParsedReportFlags {
+        verdict: None,
+        summary: None,
+        sha: None,
+        evidence_raw: None,
+        summary_changed: None,
+        summary_verified: None,
+        summary_risk: None,
+        pos: Vec::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--verdict" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--verdict requires pass|fail".into());
+                };
+                out.verdict = Some(v.clone());
+                i += 2;
+            }
+            "--summary" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--summary requires text".into());
+                };
+                out.summary = Some(v.clone());
+                i += 2;
+            }
+            "--sha" | "--head-sha" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--sha requires a commit SHA".into());
+                };
+                out.sha = Some(v.clone());
+                i += 2;
+            }
+            "--evidence" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--evidence requires JSON or @file".into());
+                };
+                out.evidence_raw = Some(v.clone());
+                i += 2;
+            }
+            "--changed" | "--summary-changed" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--changed requires text".into());
+                };
+                out.summary_changed = Some(v.clone());
+                i += 2;
+            }
+            "--verified" | "--summary-verified" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--verified requires text".into());
+                };
+                out.summary_verified = Some(v.clone());
+                i += 2;
+            }
+            "--risk" | "--summary-risk" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--risk requires text".into());
+                };
+                out.summary_risk = Some(v.clone());
+                i += 2;
+            }
+            _ => {
+                if let Some(v) = arg.strip_prefix("--verdict=") {
+                    out.verdict = Some(v.to_string());
+                } else if let Some(v) = arg.strip_prefix("--summary=") {
+                    out.summary = Some(v.to_string());
+                } else if let Some(v) = arg
+                    .strip_prefix("--sha=")
+                    .or_else(|| arg.strip_prefix("--head-sha="))
+                {
+                    out.sha = Some(v.to_string());
+                } else if let Some(v) = arg.strip_prefix("--evidence=") {
+                    out.evidence_raw = Some(v.to_string());
+                } else if let Some(v) = arg
+                    .strip_prefix("--changed=")
+                    .or_else(|| arg.strip_prefix("--summary-changed="))
+                {
+                    out.summary_changed = Some(v.to_string());
+                } else if let Some(v) = arg
+                    .strip_prefix("--verified=")
+                    .or_else(|| arg.strip_prefix("--summary-verified="))
+                {
+                    out.summary_verified = Some(v.to_string());
+                } else if let Some(v) = arg
+                    .strip_prefix("--risk=")
+                    .or_else(|| arg.strip_prefix("--summary-risk="))
+                {
+                    out.summary_risk = Some(v.to_string());
+                } else {
+                    out.pos.push(args[i].clone());
+                }
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct ParsedRevalidateFlags {
+    sha: Option<String>,
+    summary: Option<String>,
+    evidence_raw: Option<String>,
+    pos: Vec<String>,
+}
+
+fn parse_revalidate_flags(args: &[String]) -> Result<ParsedRevalidateFlags, String> {
+    let mut out = ParsedRevalidateFlags {
+        sha: None,
+        summary: None,
+        evidence_raw: None,
+        pos: Vec::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--sha" | "--head-sha" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--sha requires a commit SHA".into());
+                };
+                out.sha = Some(v.clone());
+                i += 2;
+            }
+            "--summary" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--summary requires text".into());
+                };
+                out.summary = Some(v.clone());
+                i += 2;
+            }
+            "--evidence" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--evidence requires JSON or @file".into());
+                };
+                out.evidence_raw = Some(v.clone());
+                i += 2;
+            }
+            _ => {
+                if let Some(v) = arg
+                    .strip_prefix("--sha=")
+                    .or_else(|| arg.strip_prefix("--head-sha="))
+                {
+                    out.sha = Some(v.to_string());
+                } else if let Some(v) = arg.strip_prefix("--summary=") {
+                    out.summary = Some(v.to_string());
+                } else if let Some(v) = arg.strip_prefix("--evidence=") {
+                    out.evidence_raw = Some(v.to_string());
+                } else {
+                    out.pos.push(args[i].clone());
+                }
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct ParsedRunFlags {
+    tool: String,
+    machine: Option<String>,
+    pos: Vec<String>,
+}
+
+fn parse_run_flags(args: &[String]) -> Result<ParsedRunFlags, String> {
+    let mut out = ParsedRunFlags {
+        tool: String::from("claude"),
+        machine: None,
+        pos: Vec::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--tool" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--tool requires claude|codex|agy".into());
+                };
+                out.tool = v.clone();
+                i += 2;
+            }
+            "--machine" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--machine requires a machine name".into());
+                };
+                out.machine = Some(v.clone());
+                i += 2;
+            }
+            _ => {
+                if let Some(v) = arg.strip_prefix("--tool=") {
+                    out.tool = v.to_string();
+                } else if let Some(v) = arg.strip_prefix("--machine=") {
+                    out.machine = Some(v.to_string());
+                } else {
+                    out.pos.push(args[i].clone());
+                }
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+struct ParsedLinkTerminalFlags {
+    track_label: Option<String>,
+    pos: Vec<String>,
+}
+
+fn parse_link_terminal_flags(args: &[String]) -> Result<ParsedLinkTerminalFlags, String> {
+    let mut out = ParsedLinkTerminalFlags {
+        track_label: None,
+        pos: Vec::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--track" | "--track-label" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--track requires a track label".into());
+                };
+                out.track_label = Some(v.clone());
+                i += 2;
+            }
+            _ => {
+                if let Some(v) = arg
+                    .strip_prefix("--track=")
+                    .or_else(|| arg.strip_prefix("--track-label="))
+                {
+                    out.track_label = Some(v.to_string());
+                } else {
+                    out.pos.push(args[i].clone());
+                }
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn parse_set_state_repo_arg(args: &[String]) -> Result<Option<String>, String> {
+    if args.len() != 1 {
+        return Err("usage: flightdeck machine set-state-repo <url|--clear>".into());
+    }
+    let raw = args[0].as_str();
+    if raw == "--clear" {
+        Ok(None)
+    } else if raw.starts_with("--") {
+        Err(format!(
+            "unknown option {raw:?} (usage: flightdeck machine set-state-repo <url|--clear>)"
+        ))
+    } else {
+        Ok(Some(raw.to_string()))
+    }
 }
 
 fn resolve_profile<'a>(
@@ -392,6 +667,82 @@ fn cmd_board(args: &[String]) {
             match local_board_store().workspace_context_json(ws_id) {
                 Ok(ctx) => print_pretty(&ctx),
                 Err(e) => fail(&e),
+            }
+        }
+        Some("export") => {
+            let Some(ws_id) = args.get(1) else {
+                fail("usage: flightdeck board export <ws-id>");
+            };
+            let req = json!({
+                "op": "act",
+                "action": "board.export",
+                "args": {"workspace_id": ws_id},
+            });
+            if let Ok(v) = server::request_unix(&req) {
+                if v["ok"] == true {
+                    print_pretty(&v["export"]);
+                } else {
+                    fail(v["error"].as_str().unwrap_or("export failed"));
+                }
+                return;
+            }
+            match local_board_store().export_workspace_json(ws_id) {
+                Ok(exp) => print_pretty(&exp),
+                Err(e) => fail(&e),
+            }
+        }
+        Some("sync-state") => {
+            if args.len() > 2 {
+                fail("usage: flightdeck board sync-state [ws-id]");
+            }
+            let ws_id = args.get(1).map(|s| s.trim()).filter(|s| !s.is_empty());
+            let req = json!({
+                "op": "act",
+                "action": "board.sync_state",
+                "args": {"workspace_id": ws_id},
+            });
+            if let Ok(v) = server::request_unix(&req) {
+                finish_hub_reply(v);
+                return;
+            }
+            let store = local_board_store();
+            if let Some(ws) = ws_id {
+                match board::state_sync::sync_workspace_state(&store, ws) {
+                    Ok(report) => {
+                        if report.pushed > 0 {
+                            board::state_sync::poke_peer_machines(&store, &report.workspace_id);
+                        }
+                        print_pretty(&json!({
+                            "ok": true,
+                            "report": &report,
+                            "pulled": report.pulled,
+                            "pushed": report.pushed,
+                            "conflicts_rebased": report.conflicts_rebased,
+                            "note": &report.note,
+                        }));
+                    }
+                    Err(e) => fail(&e),
+                }
+            } else {
+                let reports = board::state_sync::sync_all_state_repos(&store);
+                let mut total_pulled = 0usize;
+                let mut total_pushed = 0usize;
+                let mut total_conflicts = 0usize;
+                for rep in &reports {
+                    total_pulled += rep.pulled;
+                    total_pushed += rep.pushed;
+                    total_conflicts += rep.conflicts_rebased;
+                    if rep.pushed > 0 {
+                        board::state_sync::poke_peer_machines(&store, &rep.workspace_id);
+                    }
+                }
+                print_pretty(&json!({
+                    "ok": true,
+                    "reports": reports,
+                    "pulled": total_pulled,
+                    "pushed": total_pushed,
+                    "conflicts_rebased": total_conflicts,
+                }));
             }
         }
         Some("demo") => {
@@ -745,84 +1096,16 @@ fn cmd_board(args: &[String]) {
             }
         }
         Some("report") => {
-            let mut verdict = None;
-            let mut summary = None;
-            let mut sha = None;
-            let mut evidence_raw = None;
-            let mut summary_changed = None;
-            let mut summary_verified = None;
-            let mut summary_risk = None;
-            let mut pos = Vec::new();
-            let mut i = 1;
-            while i < args.len() {
-                let arg = args[i].as_str();
-                match arg {
-                    "--verdict" => {
-                        let Some(v) = args.get(i + 1) else {
-                            fail("--verdict requires pass|fail");
-                        };
-                        verdict = Some(v.clone());
-                        i += 2;
-                    }
-                    "--summary" => {
-                        let Some(v) = args.get(i + 1) else {
-                            fail("--summary requires text");
-                        };
-                        summary = Some(v.clone());
-                        i += 2;
-                    }
-                    "--sha" | "--head-sha" => {
-                        let Some(v) = args.get(i + 1) else {
-                            fail("--sha requires a commit SHA");
-                        };
-                        sha = Some(v.clone());
-                        i += 2;
-                    }
-                    "--evidence" => {
-                        let Some(v) = args.get(i + 1) else {
-                            fail("--evidence requires JSON or @file");
-                        };
-                        evidence_raw = Some(v.clone());
-                        i += 2;
-                    }
-                    "--changed" | "--summary-changed" => {
-                        let Some(v) = args.get(i + 1) else {
-                            fail("--changed requires text");
-                        };
-                        summary_changed = Some(v.clone());
-                        i += 2;
-                    }
-                    "--verified" | "--summary-verified" => {
-                        let Some(v) = args.get(i + 1) else {
-                            fail("--verified requires text");
-                        };
-                        summary_verified = Some(v.clone());
-                        i += 2;
-                    }
-                    "--risk" | "--summary-risk" => {
-                        let Some(v) = args.get(i + 1) else {
-                            fail("--risk requires text");
-                        };
-                        summary_risk = Some(v.clone());
-                        i += 2;
-                    }
-                    _ => {
-                        if let Some(v) = arg.strip_prefix("--verdict=") {
-                            verdict = Some(v.to_string());
-                        } else {
-                            pos.push(args[i].clone());
-                        }
-                        i += 1;
-                    }
-                }
-            }
-            let (Some(ws_id), Some(card_id), Some(verdict)) = (pos.first(), pos.get(1), verdict)
+            let parsed = parse_report_flags(&args[1..]).unwrap_or_else(|e| fail(&e));
+            let (Some(ws_id), Some(card_id), Some(verdict)) =
+                (parsed.pos.first(), parsed.pos.get(1), parsed.verdict)
             else {
                 fail(
                     "usage: flightdeck board report <ws-id> <card-id> --verdict pass|fail [--summary <text>] [--sha <hex>] [--evidence <json|@file>] [--changed <text>] [--verified <text>] [--risk <text>]",
                 );
             };
-            let evidence_val = evidence_raw
+            let evidence_val = parsed
+                .evidence_raw
                 .as_deref()
                 .map(|raw| load_json_arg(raw).unwrap_or_else(|e| fail(&e)));
             let req = json!({
@@ -832,12 +1115,12 @@ fn cmd_board(args: &[String]) {
                     "workspace_id": ws_id,
                     "card_id": card_id,
                     "verdict": verdict,
-                    "summary": summary,
-                    "head_sha": sha,
+                    "summary": parsed.summary,
+                    "head_sha": parsed.sha,
                     "evidence": evidence_val,
-                    "summary_changed": summary_changed,
-                    "summary_verified": summary_verified,
-                    "summary_risk": summary_risk,
+                    "summary_changed": parsed.summary_changed,
+                    "summary_verified": parsed.summary_verified,
+                    "summary_risk": parsed.summary_risk,
                 },
             });
             if let Ok(v) = server::request_unix(&req) {
@@ -850,12 +1133,12 @@ fn cmd_board(args: &[String]) {
             });
             let report = board::WorkerReport {
                 verdict,
-                summary,
-                head_sha: sha,
+                summary: parsed.summary,
+                head_sha: parsed.sha,
                 evidence,
-                summary_changed,
-                summary_verified,
-                summary_risk,
+                summary_changed: parsed.summary_changed,
+                summary_verified: parsed.summary_verified,
+                summary_risk: parsed.summary_risk,
             };
             match local_board_store().report_worker_result(ws_id, card_id, report) {
                 Ok(card) => print_pretty(&json!({
@@ -976,46 +1259,14 @@ fn cmd_board(args: &[String]) {
             }
         }
         Some("revalidate") => {
-            let mut sha = None;
-            let mut summary = None;
-            let mut evidence_raw = None;
-            let mut pos = Vec::new();
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--sha" | "--head-sha" => {
-                        let Some(v) = args.get(i + 1) else {
-                            fail("--sha requires a commit SHA");
-                        };
-                        sha = Some(v.clone());
-                        i += 2;
-                    }
-                    "--summary" => {
-                        let Some(v) = args.get(i + 1) else {
-                            fail("--summary requires text");
-                        };
-                        summary = Some(v.clone());
-                        i += 2;
-                    }
-                    "--evidence" => {
-                        let Some(v) = args.get(i + 1) else {
-                            fail("--evidence requires JSON or @file");
-                        };
-                        evidence_raw = Some(v.clone());
-                        i += 2;
-                    }
-                    _ => {
-                        pos.push(args[i].clone());
-                        i += 1;
-                    }
-                }
-            }
-            let (Some(ws_id), Some(card_id)) = (pos.first(), pos.get(1)) else {
+            let parsed = parse_revalidate_flags(&args[1..]).unwrap_or_else(|e| fail(&e));
+            let (Some(ws_id), Some(card_id)) = (parsed.pos.first(), parsed.pos.get(1)) else {
                 fail(
                     "usage: flightdeck board revalidate <ws-id> <card-id> [--sha <sha>] [--summary <text>] [--evidence <json|@file>]",
                 );
             };
-            let evidence_val = evidence_raw
+            let evidence_val = parsed
+                .evidence_raw
                 .as_deref()
                 .map(|raw| load_json_arg(raw).unwrap_or_else(|e| fail(&e)));
             let req = json!({
@@ -1024,9 +1275,9 @@ fn cmd_board(args: &[String]) {
                 "args": {
                     "workspace_id": ws_id,
                     "card_id": card_id,
-                    "head_sha": sha,
+                    "head_sha": parsed.sha,
                     "evidence": evidence_val,
-                    "summary": summary,
+                    "summary": parsed.summary,
                 },
             });
             if let Ok(v) = server::request_unix(&req) {
@@ -1040,9 +1291,9 @@ fn cmd_board(args: &[String]) {
             match local_board_store().revalidate_card_opt(
                 ws_id,
                 card_id,
-                sha.as_deref(),
+                parsed.sha.as_deref(),
                 evidence,
-                summary.as_deref(),
+                parsed.summary.as_deref(),
             ) {
                 Ok(card) => print_pretty(&card),
                 Err(e) => fail(&e),
@@ -1177,33 +1428,8 @@ fn cmd_board(args: &[String]) {
             }
         }
         Some("run") => {
-            let mut tool = String::from("claude");
-            let mut machine = None;
-            let mut pos = Vec::new();
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--tool" => {
-                        let Some(v) = args.get(i + 1) else {
-                            fail("--tool requires claude|codex|agy");
-                        };
-                        tool = v.clone();
-                        i += 2;
-                    }
-                    "--machine" => {
-                        let Some(v) = args.get(i + 1) else {
-                            fail("--machine requires a machine name");
-                        };
-                        machine = Some(v.clone());
-                        i += 2;
-                    }
-                    _ => {
-                        pos.push(args[i].clone());
-                        i += 1;
-                    }
-                }
-            }
-            let (Some(ws_id), Some(card_id)) = (pos.first(), pos.get(1)) else {
+            let parsed = parse_run_flags(&args[1..]).unwrap_or_else(|e| fail(&e));
+            let (Some(ws_id), Some(card_id)) = (parsed.pos.first(), parsed.pos.get(1)) else {
                 fail(
                     "usage: flightdeck board run <ws-id> <card-id> [--tool claude|codex|agy] [--machine <name>]",
                 );
@@ -1214,15 +1440,20 @@ fn cmd_board(args: &[String]) {
                 "args": {
                     "workspace_id": ws_id,
                     "card_id": card_id,
-                    "tool": tool,
-                    "machine": machine,
+                    "tool": parsed.tool,
+                    "machine": parsed.machine,
                 },
             });
             if let Ok(v) = server::request_unix(&req) {
                 finish_hub_reply(v);
                 return;
             }
-            match local_board_store().prepare_run_agent(ws_id, card_id, &tool, machine.as_deref()) {
+            match local_board_store().prepare_run_agent(
+                ws_id,
+                card_id,
+                &parsed.tool,
+                parsed.machine.as_deref(),
+            ) {
                 Ok((card, plan)) => print_pretty(&json!({
                     "ok": true,
                     "card_id": card.id,
@@ -1234,26 +1465,9 @@ fn cmd_board(args: &[String]) {
             }
         }
         Some("link-terminal") => {
-            let mut track_label = None;
-            let mut pos = Vec::new();
-            let mut i = 1;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--track" | "--track-label" => {
-                        let Some(v) = args.get(i + 1) else {
-                            fail("--track requires a track label");
-                        };
-                        track_label = Some(v.clone());
-                        i += 2;
-                    }
-                    _ => {
-                        pos.push(args[i].clone());
-                        i += 1;
-                    }
-                }
-            }
+            let parsed = parse_link_terminal_flags(&args[1..]).unwrap_or_else(|e| fail(&e));
             let (Some(ws_id), Some(card_id), Some(terminal)) =
-                (pos.first(), pos.get(1), pos.get(2))
+                (parsed.pos.first(), parsed.pos.get(1), parsed.pos.get(2))
             else {
                 fail(
                     "usage: flightdeck board link-terminal <ws-id> <card-id> <terminal> [--track <label>]",
@@ -1266,7 +1480,7 @@ fn cmd_board(args: &[String]) {
                     "workspace_id": ws_id,
                     "card_id": card_id,
                     "terminal": terminal,
-                    "track_label": track_label,
+                    "track_label": parsed.track_label,
                 },
             });
             if let Ok(v) = server::request_unix(&req) {
@@ -1277,7 +1491,7 @@ fn cmd_board(args: &[String]) {
                 ws_id,
                 card_id,
                 terminal,
-                track_label.as_deref(),
+                parsed.track_label.as_deref(),
             ) {
                 Ok(card) => print_pretty(&card),
                 Err(e) => fail(&e),
@@ -1401,6 +1615,20 @@ fn cmd_machine(args: &[String]) {
                 "args": {"machine": cfg},
             }));
             println!("created {} ({})", path.display(), cfg.machine_id);
+        }
+        Some("set-state-repo") => {
+            let url = parse_set_state_repo_arg(&args[1..]).unwrap_or_else(|e| fail(&e));
+            match machine::set_state_repo(&paths::machine_json(), url) {
+                Ok(cfg) => {
+                    let _ = server::request_unix(&json!({
+                        "op": "act",
+                        "action": "board.save_machine",
+                        "args": {"machine": &cfg},
+                    }));
+                    print_pretty(&cfg);
+                }
+                Err(e) => fail(&e),
+            }
         }
         _ => fail(USAGE),
     }
@@ -1562,10 +1790,77 @@ mod tests {
     }
 
     #[test]
+    fn equals_flag_parsers_and_set_state_repo_work() {
+        let reval = parse_revalidate_flags(&vec_s(&[
+            "shopms",
+            "BL-1",
+            "--sha=deadbeef",
+            "--summary=All green",
+            r#"--evidence=[{"text":"ok","ok":true}]"#,
+        ]))
+        .unwrap();
+        assert_eq!(reval.pos, vec_s(&["shopms", "BL-1"]));
+        assert_eq!(reval.sha.as_deref(), Some("deadbeef"));
+        assert_eq!(reval.summary.as_deref(), Some("All green"));
+        assert!(reval.evidence_raw.as_deref().unwrap().starts_with('['));
+
+        let run = parse_run_flags(&vec_s(&[
+            "shopms",
+            "BL-1",
+            "--tool=codex",
+            "--machine=nhons-macbook-pro",
+        ]))
+        .unwrap();
+        assert_eq!(run.pos, vec_s(&["shopms", "BL-1"]));
+        assert_eq!(run.tool, "codex");
+        assert_eq!(run.machine.as_deref(), Some("nhons-macbook-pro"));
+
+        let link =
+            parse_link_terminal_flags(&vec_s(&["shopms", "BL-1", "local:t9", "--track=mobile"]))
+                .unwrap();
+        assert_eq!(link.pos, vec_s(&["shopms", "BL-1", "local:t9"]));
+        assert_eq!(link.track_label.as_deref(), Some("mobile"));
+
+        let report = parse_report_flags(&vec_s(&[
+            "shopms",
+            "BL-1",
+            "--verdict=pass",
+            "--sha=abc1234",
+            "--summary=Checks ok",
+            "--changed=Updated API",
+            "--verified=cargo test",
+            "--risk=Low",
+        ]))
+        .unwrap();
+        assert_eq!(report.pos, vec_s(&["shopms", "BL-1"]));
+        assert_eq!(report.verdict.as_deref(), Some("pass"));
+        assert_eq!(report.sha.as_deref(), Some("abc1234"));
+        assert_eq!(report.summary.as_deref(), Some("Checks ok"));
+        assert_eq!(report.summary_changed.as_deref(), Some("Updated API"));
+        assert_eq!(report.summary_verified.as_deref(), Some("cargo test"));
+        assert_eq!(report.summary_risk.as_deref(), Some("Low"));
+
+        let (prof, pos) = extract_profile_flag(&vec_s(&["repo", "key", "--profile=state"]));
+        assert_eq!(prof.as_deref(), Some("state"));
+        assert_eq!(pos, vec_s(&["repo", "key"]));
+
+        assert_eq!(
+            parse_set_state_repo_arg(&vec_s(&["git@github.com:acme/state.git"])).unwrap(),
+            Some("git@github.com:acme/state.git".into())
+        );
+        assert_eq!(
+            parse_set_state_repo_arg(&vec_s(&["--clear"])).unwrap(),
+            None
+        );
+        assert!(parse_set_state_repo_arg(&vec_s(&[])).is_err());
+        assert!(parse_set_state_repo_arg(&vec_s(&["--unknown"])).is_err());
+    }
+
+    #[test]
     fn skill_doc_stays_concise_and_covers_guardrails() {
         let lines = skill::SKILL_MD.lines().count();
         assert!(
-            (50..=125).contains(&lines),
+            (50..=94).contains(&lines),
             "unexpected skill line count: {lines}"
         );
         for token in [
@@ -1573,6 +1868,9 @@ mod tests {
             "board detect",
             "board schema",
             "board context",
+            "board export",
+            "board sync-state",
+            "machine set-state-repo",
             "board batch",
             "board report",
             "board autopilot",

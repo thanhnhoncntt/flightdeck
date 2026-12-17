@@ -10,15 +10,16 @@ Stay strictly inside the target workspace; never read or mutate unrelated projec
 
 ```sh
 flightdeck board detect [dir]           # read-only repo, forge, branch, iOS & workflow detection
-flightdeck board schema                 # v0.4 enums, gate hooks, bounds, and actor rules
+flightdeck board schema                 # v0.5 enums, gate hooks, bounds, and actor rules
 flightdeck board context <ws>           # compact snapshot for one workspace only (no secrets)
+flightdeck board export <ws>            # full secret-free snapshot (brief/steps/evidence/decisions/tracks)
 flightdeck board overlaps <ws>          # check active branches for shared modified files
 ```
 
 Use `context <ws>` instead of `list` when working on one project so other workspaces stay out of context.
-`context` omits `machine.json` auth profiles and credentials.
+`context` and `export` omit `machine.json` auth profiles and credentials.
 
-## Configure a board (bounded)
+## Configure, bridge & Hybrid 2-Mac sync
 
 ```sh
 flightdeck board init [preset] [dir] [name]
@@ -26,6 +27,8 @@ flightdeck board patch <ws> '<json>|@file' [--dry-run]
 flightdeck board columns-set <ws> '<json>|@file' [--dry-run]
 flightdeck board sync-gh <ws> [--dry-run]
 flightdeck board register-remote <machine> <remote-ws> <remote-root> [local-id]
+flightdeck machine set-state-repo <url|--clear>
+flightdeck board sync-state [ws]        # 3-way merge with private git state_repo + peer poke
 flightdeck board demo [--clear]
 ```
 
@@ -33,9 +36,9 @@ Workflow presets: `simple` (default), `multi-repo-pr`, `multi-repo-mr`, `monorep
 
 - Always run `--dry-run` first when editing project config, columns, or syncing GitHub issues.
 - `patch` accepts only: `name`, `group`, `mode_label`, `isolation`, `tracker`, `scopes`, `repos`, `max_attempts` (`1..=10`), `state_repo`, `autopilot`, `autopilot_tool`, `autopilot_review_tool`, `autopilot_timeout_mins` (`5..=240`), `gh_repo`, `gh_label`, `id_prefix`. Unknown fields, `id` / `profile`, escaping repo paths, and human-only changes as an agent are rejected.
-- `columns-set` enforces `2..=12` unique columns (`queue | active | gate | done`), requires at least one `queue` and `done`, validates `approve_to` / `bounce_to`, and supports bounded `gate_hook` (`none | commit-trunk | gh-merge-squash | gh-merge | gh-close-issue`) strictly on `gate` columns (rejected on non-gate columns).
-- `sync-gh` requires both `gh_repo` and a maintainer-applied `gh_label`; it matches strictly by `external_ref` (never mutating unrelated local cards or pulling cards out of `active`/`gate`/`done`).
-- `register-remote` bridges a workspace hosted on another Herdr machine over argv-only `hc exec` (hub refreshes every 15s and proxies mutations).
+- `columns-set` enforces `2..=12` unique columns (`queue | active | gate | done`), requires at least one `queue` and `done`, validates `approve_to` / `bounce_to`, and supports bounded `gate_hook` (`none | commit-trunk | gh-merge-squash | gh-merge | gh-close-issue`) strictly on `gate` columns.
+- `sync-gh` requires both `gh_repo` and a maintainer-applied `gh_label`; it matches strictly by `external_ref` (never pulling cards out of `active`/`gate`/`done`).
+- **Unified 2-Mac checkouts & Hybrid sync:** Local and remote checkouts sharing the same git `project_key` merge into one workspace (`Board / List` views with a `Run on` checkout picker). Configure `machine set-state-repo <private-git-url>` on both Macs for offline-safe Hybrid sync (`sync-state` runs every 20s and after local mutations, rebasing offline ID collisions automatically and poking peers over `hc exec`); without `state_repo`, `register-remote` bridges mutations over argv-only `hc exec`.
 - `demo` seeds 4 isolated sample workspaces under `~/.cache/flightdeck/demo`; `--clear` removes only demo workspaces.
 
 ## Task lifecycle, batch planning & Autopilot
@@ -56,7 +59,7 @@ flightdeck board approve <ws> <card> [decision=idx...] [--run-hook]
 
 - `batch` pre-validates all `1..=25` cards before writing (rolling back on write error), assigning sequential IDs with `scopes`, `needs`, `brief`, `decisions`, and `priority`.
 - `report` records worker pass/fail results plus the 3-line PO summary (`--changed`, `--verified`, `--risk`), refusing cards with an active `hold_reason`: `pass` advances an `active` card by one column (never bypassing a `gate`); `fail` bounces the card and increments `attempt_epoch`.
-- `run` checks `diff_last_writer` (cross-model review), prepares worktrees for `worktree-pr`, and returns the execution plan (`folder`, `tab_name`, `argv`, `prompt`).
+- `run` checks `diff_last_writer` (cross-model review), resolves peer checkouts when `--machine` targets another Mac, prepares local worktrees for `worktree-pr`, and returns the execution plan (`folder`, `tab_name`, `argv`, `prompt`).
 - `autopilot` (opt-in, hub ticks every 10s when enabled) dispatches ready cards, bounced stale cards, and cross-model reviews respecting `priority`, `needs`, machine-wide `max_swarms`, file overlaps, `ddl_lock`, `heavy_lock`, `shared-trunk` scopes, and `autopilot_timeout_mins` auto-holds.
 - `bounce` keeps worktrees/branches intact, increments `attempt_epoch`, and marks `stale_evidence = true`. At `attempt_epoch >= max_attempts` (default `3`), the circuit breaker auto-holds the card; stop looping and report the blocker.
 - After fixing a bounced card, run `revalidate` (with `--sha <hex>` and/or passing `--evidence`) or `report --verdict pass --sha <hex>` before review.

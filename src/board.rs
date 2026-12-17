@@ -6,6 +6,10 @@ pub mod autopilot;
 pub mod gh_sync;
 #[path = "remote_board.rs"]
 pub mod remote_board;
+#[path = "state_sync.rs"]
+pub mod state_sync;
+
+pub use crate::machine::normalize_git_remote_key;
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -328,6 +332,25 @@ pub struct RunPlan {
     pub worktree: Option<String>,
 }
 
+/// One machine checkout participating in a unified multi-machine workspace view.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckoutInfo {
+    pub machine: String,
+    pub root: String,
+    pub local: bool,
+    pub ws_id: String,
+    pub online: bool,
+}
+
+/// Cached hybrid state-repo sync status reported per workspace in `view_json()`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStateInfo {
+    pub repo: Option<String>,
+    pub last_sync_ms: Option<u64>,
+    pub status: String,
+    pub error: Option<String>,
+}
+
 /// Repository definition inside `.flightdeck/project.json`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoSpec {
@@ -376,6 +399,8 @@ pub struct ProjectManifest {
     pub name: String,
     #[serde(default = "default_group")]
     pub group: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_key: Option<String>,
     #[serde(default)]
     pub profile: Option<String>,
     #[serde(default = "default_isolation")]
@@ -530,6 +555,10 @@ pub struct Card {
     pub started_at_ms: Option<u64>,
     #[serde(default)]
     pub last_activity_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<u64>,
     #[serde(default)]
     pub priority: u8,
 }
@@ -560,6 +589,8 @@ impl Default for Card {
             summary_risk: None,
             started_at_ms: None,
             last_activity_ms: None,
+            created_at_ms: None,
+            updated_at_ms: None,
             priority: 0,
         }
     }
@@ -884,6 +915,38 @@ pub fn validate_columns(columns: &[ColumnDef]) -> Result<Vec<ColumnDef>, String>
     Ok(normalized)
 }
 
+/// Detects a canonical `project_key` by reading `git remote get-url origin` on `root`
+/// (or the first configured repository path) without mutating anything.
+pub fn detect_project_key(root: &Path, manifest: &ProjectManifest) -> Option<String> {
+    if let Some(key) = board_ops::read_origin_url(root).and_then(|u| normalize_git_remote_key(&u)) {
+        return Some(key);
+    }
+    for repo in &manifest.repos {
+        let repo_dir = resolve_manifest_repo_dir(root, Some(repo));
+        if repo_dir == root {
+            continue;
+        }
+        if let Some(key) =
+            board_ops::read_origin_url(&repo_dir).and_then(|u| normalize_git_remote_key(&u))
+        {
+            return Some(key);
+        }
+    }
+    None
+}
+
+pub(crate) fn effective_project_key(root: &Path, manifest: &ProjectManifest) -> Option<String> {
+    if let Some(raw) = manifest
+        .project_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(normalize_git_remote_key(raw).unwrap_or_else(|| raw.to_ascii_lowercase()));
+    }
+    detect_project_key(root, manifest)
+}
+
 /// Initializes `.flightdeck/{project.json, board.json, tasks/}` under `dir` from a preset
 /// without overwriting any existing manifest or board file.
 pub fn init_workspace(
@@ -945,6 +1008,7 @@ pub fn init_workspace(
     if let Some(g) = group.map(str::trim).filter(|s| !s.is_empty()) {
         manifest.group = g.to_string();
     }
+    manifest.project_key = detect_project_key(&dir, &manifest);
 
     let fd_dir = dir.join(".flightdeck");
     let tasks_dir = fd_dir.join("tasks");
@@ -1014,6 +1078,7 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 id: id.clone(),
                 name: name.into(),
                 group: "Company".into(),
+                project_key: None,
                 profile: None,
                 isolation: IsolationMode::WorktreePr,
                 tracker: TrackerKind::Local,
@@ -1068,6 +1133,7 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 id: id.clone(),
                 name: name.into(),
                 group: "Company".into(),
+                project_key: None,
                 profile: None,
                 isolation: IsolationMode::WorktreePr,
                 tracker: TrackerKind::Jira,
@@ -1133,6 +1199,7 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 id: id.clone(),
                 name: name.into(),
                 group: "Personal".into(),
+                project_key: None,
                 profile: None,
                 isolation: IsolationMode::WorktreePr,
                 tracker: TrackerKind::Local,
@@ -1193,6 +1260,7 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 id: id.clone(),
                 name: name.into(),
                 group: "Personal".into(),
+                project_key: None,
                 profile: None,
                 isolation: IsolationMode::SharedTrunk,
                 tracker: TrackerKind::GithubIssues,
@@ -1242,6 +1310,7 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 id: id.clone(),
                 name: name.into(),
                 group: "Personal".into(),
+                project_key: None,
                 profile: None,
                 isolation: IsolationMode::WorktreePr,
                 tracker: TrackerKind::Local,
@@ -1289,6 +1358,7 @@ pub(crate) struct RemoteSnapshot {
 struct StoreState {
     overlaps: HashMap<String, Vec<Overlap>>,
     remote_snapshots: HashMap<String, RemoteSnapshot>,
+    sync_states: HashMap<String, SyncStateInfo>,
     fingerprint: Vec<(String, u64, u128)>,
 }
 
@@ -1317,9 +1387,28 @@ impl BoardStore {
             state: Mutex::new(StoreState {
                 overlaps: HashMap::new(),
                 remote_snapshots: HashMap::new(),
+                sync_states: HashMap::new(),
                 fingerprint: initial_fp,
             }),
         })
+    }
+
+    pub(crate) fn registry_path(&self) -> &Path {
+        &self.registry_path
+    }
+
+    pub(crate) fn machine_path(&self) -> &Path {
+        &self.machine_path
+    }
+
+    pub(crate) fn set_sync_state(&self, ws_id: &str, info: SyncStateInfo) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.sync_states.insert(ws_id.to_string(), info);
+    }
+
+    pub(crate) fn remote_snapshots_clone(&self) -> HashMap<String, RemoteSnapshot> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.remote_snapshots.clone()
     }
 
     /// Returns the monotonic board state version for subscriber push detection.
@@ -1327,7 +1416,7 @@ impl BoardStore {
         self.version.load(Ordering::SeqCst)
     }
 
-    fn refresh_and_bump(&self) {
+    pub(crate) fn refresh_and_bump(&self) {
         let fp = compute_fingerprint(&self.registry_path, &self.machine_path);
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1381,11 +1470,13 @@ impl BoardStore {
         }
         let manifest = load_manifest(&dir)?;
         let canonical = std::fs::canonicalize(&dir).unwrap_or(dir);
+        let project_key = effective_project_key(&canonical, &manifest);
         let entry = WorkspaceEntry {
             id: manifest.id,
             root: canonical.to_string_lossy().into_owned(),
             machine: None,
             remote_ws_id: None,
+            project_key,
         };
 
         {
@@ -1429,6 +1520,7 @@ impl BoardStore {
             machine::save_registry_to(&self.registry_path, &reg)?;
             st.overlaps.remove(ws_id);
             st.remote_snapshots.remove(ws_id);
+            st.sync_states.remove(ws_id);
         }
         self.refresh_and_bump();
         Ok(())
@@ -1489,6 +1581,7 @@ impl BoardStore {
                     root: canonical.to_string_lossy().into_owned(),
                     machine: None,
                     remote_ws_id: None,
+                    project_key: None,
                 });
                 seeded_ids.push(spec.id.to_string());
             }
@@ -1599,6 +1692,7 @@ impl BoardStore {
                 None => next_card_id(&root, &manifest, &existing),
             };
             let machine_cfg = machine::load_machine_from(&self.machine_path);
+            let now = paths::now_ms();
             let card = Card {
                 id: card_id,
                 title: title.to_string(),
@@ -1627,6 +1721,8 @@ impl BoardStore {
                 summary_risk: None,
                 started_at_ms: None,
                 last_activity_ms: None,
+                created_at_ms: Some(now),
+                updated_at_ms: Some(now),
                 priority: 0,
             };
             write_card(&root, &card)?;
@@ -1720,6 +1816,7 @@ impl BoardStore {
                     decisions.push(dec);
                 }
 
+                let now = paths::now_ms();
                 let card = Card {
                     id: card_id,
                     title: title.to_string(),
@@ -1759,6 +1856,8 @@ impl BoardStore {
                     summary_risk: None,
                     started_at_ms: None,
                     last_activity_ms: None,
+                    created_at_ms: Some(now),
+                    updated_at_ms: Some(now),
                     priority: item.priority,
                 };
                 working_existing.push(card.clone());
@@ -1857,7 +1956,9 @@ impl BoardStore {
                 ));
             }
 
-            card.last_activity_ms = Some(paths::now_ms());
+            let now = paths::now_ms();
+            card.last_activity_ms = Some(now);
+            card.updated_at_ms = Some(now);
             if let Some(s) = report
                 .summary_changed
                 .as_deref()
@@ -1997,7 +2098,12 @@ impl BoardStore {
                     Some(_) => {}
                 }
             }
-            write_typed_json(&path, card)?;
+            let mut next_card = card.clone();
+            if next_card.created_at_ms.is_none() {
+                next_card.created_at_ms = existing.created_at_ms;
+            }
+            next_card.updated_at_ms = Some(paths::now_ms());
+            write_typed_json(&path, &next_card)?;
         }
         self.refresh_and_bump();
         Ok(())
@@ -2040,6 +2146,7 @@ impl BoardStore {
             }
 
             card.col = to_col.to_string();
+            card.updated_at_ms = Some(paths::now_ms());
             write_typed_json(&path, &card)?;
             card
         };
@@ -2201,6 +2308,7 @@ impl BoardStore {
                 ),
             });
             card.col = next_col;
+            card.updated_at_ms = Some(paths::now_ms());
             write_typed_json(&path, &card)?;
             (card, hook_result)
         };
@@ -2224,6 +2332,7 @@ impl BoardStore {
             let board = load_board(&root)?;
             let (mut card, path) = load_card_with_path(&root, card_id)?;
             apply_bounce_to_card(&manifest, &board, &mut card, note)?;
+            card.updated_at_ms = Some(paths::now_ms());
             write_typed_json(&path, &card)?;
             card
         };
@@ -2317,6 +2426,7 @@ impl BoardStore {
                         .unwrap_or_default()
                 ),
             });
+            card.updated_at_ms = Some(paths::now_ms());
             write_typed_json(&path, &card)?;
             card
         };
@@ -2345,6 +2455,7 @@ impl BoardStore {
                     .map(|h| format!("Cleared hold: {h}"))
                     .unwrap_or_else(|| "Resumed card".into()),
             });
+            card.updated_at_ms = Some(paths::now_ms());
             write_typed_json(&path, &card)?;
             card
         };
@@ -2662,11 +2773,14 @@ impl BoardStore {
             })
             .collect();
 
+        let project_key = effective_project_key(&root, &manifest);
+
         Ok(json!({
             "manifest": {
                 "id": manifest.id,
                 "name": manifest.name,
                 "group": manifest.group,
+                "project_key": project_key,
                 "isolation": manifest.isolation,
                 "tracker": manifest.tracker,
                 "mode_label": manifest.mode_label,
@@ -2683,6 +2797,7 @@ impl BoardStore {
                 "id_prefix": manifest.id_prefix,
                 "is_demo": is_under_demo_root(&root),
             },
+            "project_key": project_key,
             "columns": columns_json,
             "cards": card_summaries,
             "overlaps": overlaps,
@@ -2698,6 +2813,145 @@ impl BoardStore {
         }))
     }
 
+    /// Exports a full, secret-free single-workspace snapshot for remote bridging (preserving
+    /// complete card `body`, `brief`, `steps`, `evidence`, `decisions`, `tracks`, PO summaries,
+    /// screenshot metadata, repo branch info, and `project_key`).
+    pub fn export_workspace_json(&self, ws_id: &str) -> Result<Value, String> {
+        let (root, manifest, board, cards, overlaps) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let root = self.resolve_workspace_root(ws_id)?;
+            let manifest = load_manifest(&root)?;
+            let board = load_board(&root)?;
+            let cards = load_cards(&root);
+            let overlaps = st.overlaps.get(ws_id).cloned().unwrap_or_default();
+            (root, manifest, board, cards, overlaps)
+        };
+
+        let machine_cfg = machine::load_machine_from(&self.machine_path);
+        let project_key = effective_project_key(&root, &manifest);
+        let col_map: HashMap<&str, &ColumnDef> =
+            board.columns.iter().map(|c| (c.id.as_str(), c)).collect();
+
+        let mut queue_n = 0usize;
+        let mut active_n = 0usize;
+        let mut gate_n = 0usize;
+        let mut done_n = 0usize;
+        let mut needs_human_n = 0usize;
+
+        let full_cards: Vec<Value> = cards
+            .iter()
+            .map(|card| {
+                let col_def = col_map.get(card.col.as_str()).copied();
+                match col_def.map(|c| c.kind) {
+                    Some(ColumnKind::Queue) => queue_n += 1,
+                    Some(ColumnKind::Active) => active_n += 1,
+                    Some(ColumnKind::Gate) => gate_n += 1,
+                    Some(ColumnKind::Done) => done_n += 1,
+                    None => {}
+                }
+                let is_done = col_def.is_some_and(|c| c.kind == ColumnKind::Done);
+                let is_gate = col_def.is_some_and(|c| c.kind == ColumnKind::Gate);
+                let active_hold = card
+                    .hold_reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if !is_done && (is_gate || active_hold.is_some() || card.stale_evidence) {
+                    needs_human_n += 1;
+                }
+                let pending_decisions =
+                    card.decisions.iter().filter(|d| d.picked.is_none()).count();
+                let checks_ok = card.evidence.iter().filter(|e| e.ok).count();
+                let mut val = serde_json::to_value(card).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("body".into(), json!(card.brief.join("\n")));
+                    obj.insert(
+                        "brief_first".into(),
+                        json!(card.brief.first().cloned().unwrap_or_default()),
+                    );
+                    obj.insert("pending_decisions".into(), json!(pending_decisions));
+                    obj.insert("checks_ok".into(), json!(checks_ok));
+                    obj.insert("checks_total".into(), json!(card.evidence.len()));
+                    obj.insert("steps_count".into(), json!(card.steps.len()));
+                }
+                val
+            })
+            .collect();
+
+        let columns_json: Vec<Value> = board
+            .columns
+            .iter()
+            .map(|c| {
+                let mut val = serde_json::to_value(c).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("external_state".into(), json!(c.kind.external_state()));
+                }
+                val
+            })
+            .collect();
+
+        let repos_json: Vec<Value> = manifest
+            .repos
+            .iter()
+            .map(|r| {
+                let repo_dir = resolve_manifest_repo_dir(&root, Some(r));
+                let (current_branch, head_sha) = board_ops::read_current_branch_and_head(&repo_dir);
+                let mut val = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("current_branch".into(), json!(current_branch));
+                    obj.insert("head_sha".into(), json!(head_sha));
+                }
+                val
+            })
+            .collect();
+
+        Ok(json!({
+            "manifest": {
+                "id": manifest.id,
+                "name": manifest.name,
+                "group": manifest.group,
+                "project_key": project_key,
+                "isolation": manifest.isolation,
+                "tracker": manifest.tracker,
+                "mode_label": manifest.mode_label,
+                "scopes": manifest.scopes,
+                "repos": manifest.repos,
+                "max_attempts": manifest.max_attempts,
+                "state_repo": manifest.state_repo,
+                "autopilot": manifest.autopilot,
+                "autopilot_tool": manifest.autopilot_tool,
+                "autopilot_review_tool": manifest.autopilot_review_tool,
+                "autopilot_timeout_mins": manifest.autopilot_timeout_mins,
+                "gh_repo": manifest.gh_repo,
+                "gh_label": manifest.gh_label,
+                "id_prefix": manifest.id_prefix,
+                "is_demo": is_under_demo_root(&root),
+            },
+            "project_key": project_key,
+            "columns": columns_json,
+            "cards": full_cards,
+            "overlaps": overlaps,
+            "repos": repos_json,
+            "counts": {
+                "total": cards.len(),
+                "queue": queue_n,
+                "active": active_n,
+                "gate": gate_n,
+                "done": done_n,
+                "needs_human": needs_human_n,
+            },
+            "machine": machine::summary_json(&machine_cfg),
+        }))
+    }
+
+    /// Resolves `(local_ws_id, local_root)` for `ws_id`, matching either a direct local workspace
+    /// registration or a local checkout sharing the same canonical `project_key` as a bridged remote ID.
+    pub fn local_checkout_for_ws(&self, ws_id: &str) -> Option<(String, PathBuf)> {
+        let reg = machine::load_registry_from(&self.registry_path);
+        let remote_map = self.remote_snapshots_clone();
+        find_local_checkout_in(&reg.workspaces, &remote_map, ws_id)
+    }
+
     /// Prepares a card and execution plan to launch an AI coding agent (`claude`, `codex`, `agy`).
     /// Enforces `diff_last_writer`, resolves/creates worktree when applicable, advances a `Queue`
     /// card only to the immediate next column when it is `Active`, and records `"Agent started"`.
@@ -2710,8 +2964,21 @@ impl BoardStore {
     ) -> Result<(Card, RunPlan), String> {
         let (argv, tool_family, tool_display) = parse_agent_tool(tool)?;
         let (card, plan) = {
-            let _lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let root = self.resolve_workspace_root(ws_id)?;
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let reg = machine::load_registry_from(&self.registry_path);
+            let root = match self.resolve_workspace_root(ws_id) {
+                Ok(r) => r,
+                Err(orig_err) => {
+                    if let Some((_, local_root)) =
+                        find_local_checkout_in(&reg.workspaces, &st.remote_snapshots, ws_id)
+                        && load_card_with_path(&local_root, card_id).is_ok()
+                    {
+                        local_root
+                    } else {
+                        return Err(orig_err);
+                    }
+                }
+            };
             let manifest = load_manifest(&root)?;
             let board = load_board(&root)?;
             let (mut card, path) = load_card_with_path(&root, card_id)?;
@@ -2753,15 +3020,39 @@ impl BoardStore {
             let is_local =
                 target_machine == machine_cfg.machine_id || target_machine == machine_cfg.hc_name;
 
+            let peer_checkout_root = if !is_local {
+                let pk = effective_project_key(&root, &manifest);
+                pk.and_then(|key| {
+                    reg.workspaces.iter().find_map(|entry| {
+                        let peer_m = entry.machine.as_deref()?;
+                        if peer_m != target_machine {
+                            return None;
+                        }
+                        let snap = st.remote_snapshots.get(&entry.id);
+                        let peer_pk = remote_board::extract_remote_project_key(entry, snap)?;
+                        peer_pk
+                            .eq_ignore_ascii_case(&key)
+                            .then(|| entry.root.clone())
+                    })
+                })
+            } else {
+                None
+            };
+
             let existing_track = card
                 .tracks
                 .iter()
                 .find(|t| !t.worktree.trim().is_empty())
                 .or_else(|| card.tracks.first());
 
-            let (folder, branch, worktree) = if manifest.isolation == IsolationMode::SharedTrunk
-                || !is_local
-            {
+            let (folder, branch, worktree) = if !is_local {
+                let b = existing_track
+                    .map(|t| t.branch.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let target_folder =
+                    peer_checkout_root.unwrap_or_else(|| root.to_string_lossy().into_owned());
+                (target_folder, b, None)
+            } else if manifest.isolation == IsolationMode::SharedTrunk {
                 let b = existing_track
                     .map(|t| t.branch.trim().to_string())
                     .filter(|s| !s.is_empty());
@@ -2802,6 +3093,7 @@ impl BoardStore {
                 card.started_at_ms = Some(now);
             }
             card.last_activity_ms = Some(now);
+            card.updated_at_ms = Some(now);
             card.owner_machine = Some(target_machine.clone());
             card.last_writer_model = Some(tool_display.to_string());
             if cur_col.kind == ColumnKind::Queue && target_col_idx != cur_idx {
@@ -2957,6 +3249,7 @@ impl BoardStore {
                 }
             }
 
+            card.updated_at_ms = Some(paths::now_ms());
             write_typed_json(&path, &card)?;
             card
         };
@@ -3016,26 +3309,98 @@ impl BoardStore {
             obj.insert("heavy_locked".into(), json!(heavy_locked));
         }
 
-        let reg = machine::load_registry_from(&self.registry_path);
-        let (overlaps_map, remote_map) = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.overlaps.clone(), st.remote_snapshots.clone())
+        let local_machine_name = if machine_cfg.hc_name.trim().is_empty() {
+            machine_cfg.machine_id.clone()
+        } else {
+            machine_cfg.hc_name.clone()
         };
 
-        let mut all_gates = Vec::new();
-        let mut all_needs = Vec::new();
-        let mut workspaces = Vec::new();
+        let reg = machine::load_registry_from(&self.registry_path);
+        let (overlaps_map, remote_map, sync_states_map) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                st.overlaps.clone(),
+                st.remote_snapshots.clone(),
+                st.sync_states.clone(),
+            )
+        };
+
+        struct WorkspaceCandidate {
+            is_local: bool,
+            project_key: Option<String>,
+            checkout: CheckoutInfo,
+            effective_state_repo: Option<String>,
+            sync_state: SyncStateInfo,
+            card_count: usize,
+            latest_activity_ms: u64,
+            online: bool,
+            ws_val: Value,
+            gates: Vec<Value>,
+            needs: Vec<Value>,
+        }
+
+        let mut candidates: Vec<WorkspaceCandidate> = Vec::new();
 
         for entry in reg.workspaces {
-            if entry.machine.is_some() {
+            if let Some(ref remote_machine_name) = entry.machine {
                 let snap = remote_map.get(&entry.id);
-                let (ws_val, mut r_gates, mut r_needs) =
+                let (ws_val, r_gates, r_needs) =
                     remote_board::workspace_view_from_snapshot(&entry, snap);
-                all_gates.append(&mut r_gates);
-                all_needs.append(&mut r_needs);
-                workspaces.push(ws_val);
+                let project_key = remote_board::extract_remote_project_key(&entry, snap);
+                let offline = ws_val["remote_offline"].as_bool().unwrap_or(true);
+                let cards_arr = ws_val["cards"].as_array();
+                let card_count = cards_arr.map_or(0, Vec::len);
+                let latest_activity_ms = cards_arr
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|c| {
+                                c["updated_at_ms"]
+                                    .as_u64()
+                                    .or_else(|| c["last_activity_ms"].as_u64())
+                                    .or_else(|| c["started_at_ms"].as_u64())
+                            })
+                            .max()
+                            .unwrap_or(0)
+                    })
+                    .unwrap_or(0);
+                let remote_repo = ws_val["state_repo"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let remote_ws_id = entry
+                    .remote_ws_id
+                    .clone()
+                    .unwrap_or_else(|| entry.id.clone());
+                let checkout = CheckoutInfo {
+                    machine: remote_machine_name.clone(),
+                    root: entry.root.clone(),
+                    local: false,
+                    ws_id: remote_ws_id,
+                    online: !offline,
+                };
+                let sync_state = SyncStateInfo {
+                    repo: remote_repo.clone(),
+                    last_sync_ms: None,
+                    status: "idle".into(),
+                    error: None,
+                };
+                candidates.push(WorkspaceCandidate {
+                    is_local: false,
+                    project_key,
+                    checkout,
+                    effective_state_repo: remote_repo,
+                    sync_state,
+                    card_count,
+                    latest_activity_ms,
+                    online: !offline,
+                    ws_val,
+                    gates: r_gates,
+                    needs: r_needs,
+                });
                 continue;
             }
+
             let root = PathBuf::from(&entry.root);
             let Ok(manifest) = load_manifest(&root) else {
                 continue;
@@ -3043,11 +3408,29 @@ impl BoardStore {
             let Ok(board) = load_board(&root) else {
                 continue;
             };
-            let cards = load_cards(&root);
+            let cards_with_paths = load_cards_with_paths(&root);
+            let cards: Vec<Card> = cards_with_paths.iter().map(|(c, _)| c.clone()).collect();
             let col_map: HashMap<&str, &ColumnDef> =
                 board.columns.iter().map(|c| (c.id.as_str(), c)).collect();
 
-            for card in &cards {
+            let mut local_gates = Vec::new();
+            let mut local_needs = Vec::new();
+            let mut latest_activity_ms = 0u64;
+
+            for (card, card_path) in &cards_with_paths {
+                let file_mtime_ms = std::fs::metadata(card_path)
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let card_ts = card
+                    .updated_at_ms
+                    .or(card.last_activity_ms)
+                    .or(card.started_at_ms)
+                    .unwrap_or(file_mtime_ms);
+                latest_activity_ms = latest_activity_ms.max(card_ts);
+
                 let col_def = col_map.get(card.col.as_str()).copied();
                 let is_gate = col_def.is_some_and(|c| c.kind == ColumnKind::Gate);
                 let is_done = col_def.is_some_and(|c| c.kind == ColumnKind::Done);
@@ -3065,7 +3448,7 @@ impl BoardStore {
                 let col_name = col_def.map(|c| c.name.as_str()).unwrap_or(&card.col);
 
                 if let Some(gate_col) = col_def.filter(|_| is_gate) {
-                    all_gates.push(json!({
+                    local_gates.push(json!({
                         "workspace_id": manifest.id,
                         "workspace_name": manifest.name,
                         "group": manifest.group,
@@ -3090,7 +3473,7 @@ impl BoardStore {
                         "approve"
                     };
                     let checks_ok = card.evidence.iter().filter(|e| e.ok).count();
-                    all_needs.push(json!({
+                    local_needs.push(json!({
                         "workspace_id": manifest.id,
                         "workspace_name": manifest.name,
                         "workspace_group": manifest.group,
@@ -3136,10 +3519,38 @@ impl BoardStore {
                 .map(|card| card_to_view_json(&root, card))
                 .collect();
 
-            workspaces.push(json!({
+            let project_key = effective_project_key(&root, &manifest).or_else(|| {
+                entry
+                    .project_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| normalize_git_remote_key(s).unwrap_or_else(|| s.to_ascii_lowercase()))
+            });
+            let effective_repo = state_sync::effective_state_repo(&manifest, &machine_cfg);
+            let sync_state = sync_states_map
+                .get(&manifest.id)
+                .filter(|cached| cached.repo == effective_repo)
+                .cloned()
+                .unwrap_or_else(|| SyncStateInfo {
+                    repo: effective_repo.clone(),
+                    last_sync_ms: None,
+                    status: "idle".into(),
+                    error: None,
+                });
+            let checkout = CheckoutInfo {
+                machine: local_machine_name.clone(),
+                root: entry.root.clone(),
+                local: true,
+                ws_id: manifest.id.clone(),
+                online: true,
+            };
+
+            let ws_val = json!({
                 "id": manifest.id,
                 "name": manifest.name,
                 "group": manifest.group,
+                "project_key": project_key,
                 "root": entry.root,
                 "profile": manifest.profile,
                 "isolation": manifest.isolation,
@@ -3162,7 +3573,126 @@ impl BoardStore {
                 "overlaps": overlaps,
                 "columns": columns_json,
                 "cards": cards_json,
-            }));
+            });
+
+            candidates.push(WorkspaceCandidate {
+                is_local: true,
+                project_key,
+                checkout,
+                effective_state_repo: effective_repo,
+                sync_state,
+                card_count: cards.len(),
+                latest_activity_ms,
+                online: true,
+                ws_val,
+                gates: local_gates,
+                needs: local_needs,
+            });
+        }
+
+        let mut key_groups: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut emission_order: Vec<Result<String, usize>> = Vec::new();
+        for (idx, cand) in candidates.iter().enumerate() {
+            if let Some(ref pk) = cand.project_key {
+                let norm = pk.to_ascii_lowercase();
+                let entry = key_groups.entry(norm.clone()).or_default();
+                if entry.is_empty() {
+                    emission_order.push(Ok(norm));
+                }
+                entry.push(idx);
+            } else {
+                emission_order.push(Err(idx));
+            }
+        }
+
+        let mut all_gates = Vec::new();
+        let mut all_needs = Vec::new();
+        let mut workspaces = Vec::new();
+
+        for item in emission_order {
+            let group_indices: Vec<usize> = match item {
+                Ok(key) => key_groups.remove(&key).unwrap_or_default(),
+                Err(idx) => vec![idx],
+            };
+            if group_indices.is_empty() {
+                continue;
+            }
+
+            let mut checkouts: Vec<CheckoutInfo> = Vec::with_capacity(group_indices.len());
+            for &i in &group_indices {
+                if candidates[i].is_local {
+                    checkouts.push(candidates[i].checkout.clone());
+                }
+            }
+            for &i in &group_indices {
+                if !candidates[i].is_local {
+                    checkouts.push(candidates[i].checkout.clone());
+                }
+            }
+
+            let local_idx = group_indices
+                .iter()
+                .copied()
+                .find(|&i| candidates[i].is_local);
+            let best_remote_idx = group_indices
+                .iter()
+                .copied()
+                .filter(|&i| !candidates[i].is_local)
+                .max_by_key(|&i| {
+                    (
+                        candidates[i].online,
+                        candidates[i].card_count,
+                        candidates[i].latest_activity_ms,
+                    )
+                });
+
+            let (chosen_idx, sync_mode) = match (local_idx, best_remote_idx) {
+                (Some(li), Some(ri)) => {
+                    if candidates[li].effective_state_repo.is_some() {
+                        (li, "hybrid")
+                    } else {
+                        let local = &candidates[li];
+                        let remote = &candidates[ri];
+                        let remote_wins = (local.card_count == 0 && remote.card_count > 0)
+                            || (remote.online
+                                && remote.card_count > 0
+                                && remote.latest_activity_ms > local.latest_activity_ms);
+                        if remote_wins {
+                            (ri, "remote-bridge")
+                        } else {
+                            (li, "local")
+                        }
+                    }
+                }
+                (Some(li), None) => {
+                    let mode = if candidates[li].effective_state_repo.is_some() {
+                        "hybrid"
+                    } else {
+                        "local"
+                    };
+                    (li, mode)
+                }
+                (None, Some(ri)) => (ri, "remote-bridge"),
+                (None, None) => continue,
+            };
+
+            let chosen = &candidates[chosen_idx];
+            let mut ws_val = chosen.ws_val.clone();
+            if let Some(obj) = ws_val.as_object_mut() {
+                obj.insert("project_key".into(), json!(chosen.project_key));
+                obj.insert(
+                    "checkouts".into(),
+                    serde_json::to_value(&checkouts).unwrap_or_else(|_| json!([])),
+                );
+                obj.insert("sync_mode".into(), json!(sync_mode));
+                obj.insert(
+                    "sync_state".into(),
+                    serde_json::to_value(&chosen.sync_state).unwrap_or(Value::Null),
+                );
+            }
+            all_gates.extend(chosen.gates.iter().cloned());
+            all_needs.extend(chosen.needs.iter().cloned());
+            workspaces.push(ws_val);
         }
 
         json!({
@@ -3174,7 +3704,7 @@ impl BoardStore {
         })
     }
 
-    fn resolve_workspace_root(&self, ws_id: &str) -> Result<PathBuf, String> {
+    pub(crate) fn resolve_workspace_root(&self, ws_id: &str) -> Result<PathBuf, String> {
         let reg = machine::load_registry_from(&self.registry_path);
         let entry = reg
             .workspaces
@@ -3188,6 +3718,45 @@ impl BoardStore {
         }
         Ok(PathBuf::from(entry.root))
     }
+}
+
+fn find_local_checkout_in(
+    entries: &[WorkspaceEntry],
+    remote_map: &HashMap<String, RemoteSnapshot>,
+    ws_id: &str,
+) -> Option<(String, PathBuf)> {
+    if let Some(local) = entries
+        .iter()
+        .find(|w| w.machine.is_none() && w.id == ws_id)
+    {
+        return Some((local.id.clone(), PathBuf::from(&local.root)));
+    }
+    let target = entries
+        .iter()
+        .find(|w| w.id == ws_id || w.remote_ws_id.as_deref() == Some(ws_id))?;
+    let target_key = if target.machine.is_some() {
+        remote_board::extract_remote_project_key(target, remote_map.get(&target.id))
+    } else {
+        let root = PathBuf::from(&target.root);
+        load_manifest(&root)
+            .ok()
+            .and_then(|m| effective_project_key(&root, &m))
+            .or_else(|| target.project_key.clone())
+    }?;
+    for entry in entries.iter().filter(|w| w.machine.is_none()) {
+        let root = PathBuf::from(&entry.root);
+        let key = load_manifest(&root)
+            .ok()
+            .and_then(|m| effective_project_key(&root, &m))
+            .or_else(|| entry.project_key.clone());
+        if key
+            .as_deref()
+            .is_some_and(|k| k.eq_ignore_ascii_case(&target_key))
+        {
+            return Some((entry.id.clone(), root));
+        }
+    }
+    None
 }
 
 fn load_manifest(root: &Path) -> Result<ProjectManifest, String> {
@@ -3627,7 +4196,7 @@ fn execute_gate_hook(
     }
 }
 
-fn fnv1a_64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         h ^= u64::from(b);
@@ -5650,9 +6219,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    pub(crate) static CACHE_ENV_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn demo_sandbox_init_and_clear_isolated_under_cache_dir() {
-        static CACHE_ENV_LOCK: Mutex<()> = Mutex::new(());
         struct CacheEnvGuard(Option<String>);
         impl Drop for CacheEnvGuard {
             fn drop(&mut self) {
@@ -7066,6 +7636,311 @@ mod tests {
         assert!(acme_08.summary_changed.is_some());
         assert!(acme_08.summary_verified.is_some());
         assert!(acme_08.summary_risk.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_workspace_json_preserves_full_cards_and_omits_secrets() {
+        let root = temp_dir("export-full");
+        let ws_dir = root.join("shopms");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        init_git_repo(
+            &ws_dir,
+            "main",
+            Some("git@github.com:ThanhNhonCNTT/ShopMS.git"),
+        );
+        std::fs::write(ws_dir.join("README.md"), "# shopms\n").unwrap();
+        run_git_test(&ws_dir, &["add", "README.md"]);
+        run_git_test(&ws_dir, &["commit", "-m", "init"]);
+
+        let mut profiles = HashMap::new();
+        profiles.insert(
+            "corp".into(),
+            machine::AuthProfile {
+                env: HashMap::from([("GH_TOKEN".into(), "ghp_export_secret_token".into())]),
+            },
+        );
+        let machine_cfg = MachineConfig {
+            machine_id: "mac-studio".into(),
+            hc_name: "mac-studio".into(),
+            profiles,
+            ..Default::default()
+        };
+        let store = BoardStore::new(
+            root.join("workspaces.json"),
+            root.join("machine.json"),
+            Arc::new(|| {}),
+        );
+        store.save_machine(machine_cfg).unwrap();
+
+        let mut manifest = store
+            .init_and_register(&ws_dir, "multi-repo-pr", Some("ShopMS"), Some("Personal"))
+            .unwrap();
+        assert_eq!(
+            manifest.project_key.as_deref(),
+            Some("github.com/thanhnhoncntt/shopms")
+        );
+        manifest.profile = Some("corp".into());
+        write_typed_json(&ws_dir.join(".flightdeck/project.json"), &manifest).unwrap();
+
+        let mut card = store
+            .create_card(
+                "shopms",
+                Some("FD-1"),
+                "Unify checkout pipeline",
+                Some("lead_merge"),
+                vec!["api".into(), "web".into()],
+                Some("Line one\nLine two"),
+            )
+            .unwrap();
+        card.evidence = vec![
+            EvidenceBadge {
+                text: "cargo test 54/54".into(),
+                ok: true,
+            },
+            EvidenceBadge {
+                text: "e2e smoke".into(),
+                ok: false,
+            },
+        ];
+        card.decisions = vec![DecisionGate {
+            id: "D-1".into(),
+            title: "Retry window".into(),
+            options: vec![DecisionOption {
+                title: "Exponential".into(),
+                desc: "5m cap".into(),
+            }],
+            picked: None,
+        }];
+        card.tracks = vec![ExecTrack {
+            label: "shopms".into(),
+            status: "review".into(),
+            repo: "shopms".into(),
+            branch: "fd/fd-1".into(),
+            worktree: ".flightdeck/worktrees/FD-1".into(),
+            merge: Some(MergeStrategy::Squash),
+            pr: Some("#42".into()),
+            after: vec![],
+            terminal: Some("term-1".into()),
+        }];
+        card.screenshots = vec![ScreenshotRef {
+            label: "Checkout".into(),
+            path: ".flightdeck/evidence/checkout.png".into(),
+            caption: "Verified".into(),
+        }];
+        card.steps = vec![CardStep {
+            name: "Build".into(),
+            status: "ok".into(),
+            summary: "Compiled cleanly".into(),
+            dur: "2m".into(),
+            log: "All checks green".into(),
+        }];
+        card.summary_changed = Some("Unified checkout handler".into());
+        card.summary_verified = Some("54 tests green".into());
+        card.summary_risk = Some("Low".into());
+        write_card(&ws_dir, &card).unwrap();
+
+        let exported = store.export_workspace_json("shopms").unwrap();
+        let serialized = exported.to_string();
+        assert!(!serialized.contains("ghp_export_secret_token"));
+        assert!(exported["manifest"].get("profile").is_none());
+        assert!(exported["machine"].get("profiles").is_none());
+        assert_eq!(exported["project_key"], "github.com/thanhnhoncntt/shopms");
+        assert_eq!(
+            exported["manifest"]["project_key"],
+            "github.com/thanhnhoncntt/shopms"
+        );
+        assert_eq!(exported["repos"][0]["current_branch"], "main");
+        assert!(exported["repos"][0]["head_sha"].as_str().is_some());
+
+        let c = &exported["cards"][0];
+        assert_eq!(c["id"], "FD-1");
+        assert_eq!(c["body"], "Line one\nLine two");
+        assert_eq!(c["brief"].as_array().unwrap().len(), 2);
+        assert_eq!(c["steps"][0]["summary"], "Compiled cleanly");
+        assert_eq!(c["decisions"][0]["title"], "Retry window");
+        assert_eq!(c["evidence"][0]["text"], "cargo test 54/54");
+        assert_eq!(c["tracks"][0]["pr"], "#42");
+        assert_eq!(c["screenshots"][0]["label"], "Checkout");
+        assert_eq!(c["summary_changed"], "Unified checkout handler");
+        assert_eq!(c["summary_verified"], "54 tests green");
+        assert_eq!(c["summary_risk"], "Low");
+        assert_eq!(c["checks_ok"], 1);
+        assert_eq!(c["checks_total"], 2);
+        assert_eq!(c["pending_decisions"], 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn view_json_unifies_multi_checkout_and_prepare_run_targets_peer_root() {
+        let root = temp_dir("unify-checkouts");
+        let osshop_dir = root.join("osshop");
+        std::fs::create_dir_all(&osshop_dir).unwrap();
+        init_git_repo(
+            &osshop_dir,
+            "main",
+            Some("git@github.com:thanhnhoncntt/shopms.git"),
+        );
+
+        let store = BoardStore::new(
+            root.join("workspaces.json"),
+            root.join("machine.json"),
+            Arc::new(|| {}),
+        );
+        store
+            .save_machine(MachineConfig {
+                machine_id: "mac-pro".into(),
+                hc_name: "mac-pro".into(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let manifest = store
+            .init_and_register(&osshop_dir, "simple", Some("osshop"), Some("Personal"))
+            .unwrap();
+        assert_eq!(
+            manifest.project_key.as_deref(),
+            Some("github.com/thanhnhoncntt/shopms")
+        );
+
+        store
+            .register_remote_workspace(
+                "nhons-macbook-pro",
+                "shopms",
+                "/Users/n/Projects/shopms",
+                Some("shopms"),
+            )
+            .unwrap();
+
+        let remote_cards: Vec<Value> = (1..=12)
+            .map(|n| {
+                json!({
+                    "id": format!("FD-{n}"),
+                    "title": format!("Remote card #{n}"),
+                    "col": if n == 12 { "gate" } else { "todo" },
+                    "brief": [format!("Brief for FD-{n}")],
+                    "body": format!("Brief for FD-{n}"),
+                    "steps": [{"name": "Plan", "status": "ok", "summary": "Done", "dur": "1m", "log": ""}],
+                    "evidence": [{"text": "unit ok", "ok": true}],
+                    "decisions": [],
+                    "tracks": [],
+                    "screenshots": [],
+                    "attempt_epoch": 1,
+                    "stale_evidence": false,
+                    "priority": 0
+                })
+            })
+            .collect();
+
+        {
+            let mut st = store.state.lock().unwrap();
+            st.remote_snapshots.insert(
+                "shopms".into(),
+                RemoteSnapshot {
+                    context: Some(json!({
+                        "project_key": "github.com/thanhnhoncntt/shopms",
+                        "manifest": {
+                            "id": "shopms",
+                            "name": "ShopMS",
+                            "group": "Personal",
+                            "project_key": "github.com/thanhnhoncntt/shopms",
+                            "isolation": "shared-trunk",
+                            "tracker": "local",
+                            "mode_label": "Shared trunk",
+                            "scopes": ["api", "web"],
+                            "repos": [],
+                            "max_attempts": 3,
+                            "autopilot": false,
+                            "autopilot_tool": "agy",
+                            "autopilot_review_tool": "claude",
+                            "autopilot_timeout_mins": 25
+                        },
+                        "columns": [
+                            {"id": "todo", "name": "Todo", "kind": "queue"},
+                            {"id": "gate", "name": "Gate", "kind": "gate", "approve_label": "Approve"}
+                        ],
+                        "cards": remote_cards,
+                        "overlaps": []
+                    })),
+                    offline: false,
+                },
+            );
+        }
+
+        let unified = store.view_json();
+        let ws_list = unified["workspaces"].as_array().unwrap();
+        assert_eq!(
+            ws_list.len(),
+            1,
+            "local osshop and remote shopms must merge into ONE workspace"
+        );
+        let ws = &ws_list[0];
+        assert_eq!(ws["id"], "shopms");
+        assert_eq!(ws["name"], "ShopMS");
+        assert_eq!(ws["project_key"], "github.com/thanhnhoncntt/shopms");
+        assert_eq!(ws["remote_machine"], "nhons-macbook-pro");
+        assert_eq!(ws["sync_mode"], "remote-bridge");
+        assert_eq!(ws["cards"].as_array().unwrap().len(), 12);
+        assert_eq!(ws["cards"][0]["steps"][0]["summary"], "Done");
+        assert_eq!(ws["cards"][0]["evidence"][0]["text"], "unit ok");
+
+        let checkouts = ws["checkouts"].as_array().unwrap();
+        assert_eq!(checkouts.len(), 2);
+        assert_eq!(checkouts[0]["machine"], "mac-pro");
+        assert_eq!(checkouts[0]["local"], true);
+        assert_eq!(checkouts[0]["ws_id"], "osshop");
+        assert_eq!(checkouts[1]["machine"], "nhons-macbook-pro");
+        assert_eq!(checkouts[1]["local"], false);
+        assert_eq!(checkouts[1]["ws_id"], "shopms");
+        assert_eq!(checkouts[1]["online"], true);
+
+        let resolved = store.local_checkout_for_ws("shopms").unwrap();
+        assert_eq!(resolved.0, "osshop");
+        assert_eq!(resolved.1, std::fs::canonicalize(&osshop_dir).unwrap());
+
+        store
+            .patch_project(
+                "osshop",
+                ProjectPatch {
+                    state_repo: Some(Some("git@github.com:thanhnhoncntt/fd-state.git".into())),
+                    ..Default::default()
+                },
+                false,
+                Actor::Human,
+            )
+            .unwrap();
+        store
+            .create_card(
+                "osshop",
+                Some("FD-1"),
+                "Synced local task",
+                None,
+                vec![],
+                None,
+            )
+            .unwrap();
+
+        let hybrid = store.view_json();
+        let h_list = hybrid["workspaces"].as_array().unwrap();
+        assert_eq!(h_list.len(), 1);
+        assert_eq!(h_list[0]["id"], "osshop");
+        assert_eq!(h_list[0]["sync_mode"], "hybrid");
+        assert!(h_list[0]["remote_machine"].is_null());
+        assert_eq!(
+            h_list[0]["sync_state"]["repo"],
+            "git@github.com:thanhnhoncntt/fd-state.git"
+        );
+        assert_eq!(h_list[0]["checkouts"].as_array().unwrap().len(), 2);
+
+        let (_card, peer_plan) = store
+            .prepare_run_agent("osshop", "FD-1", "claude", Some("nhons-macbook-pro"))
+            .unwrap();
+        assert_eq!(peer_plan.machine, "nhons-macbook-pro");
+        assert_eq!(peer_plan.folder, "/Users/n/Projects/shopms");
+        assert!(peer_plan.worktree.is_none());
+        assert!(!osshop_dir.join(".flightdeck/worktrees/FD-1").exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }

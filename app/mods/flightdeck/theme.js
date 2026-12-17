@@ -1,9 +1,51 @@
 import { div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { theme } from "herdr";
+import { theme, settings } from "herdr";
 
 export const TEXT = { xs: 11, sm: 12, base: 13, lg: 15, xl: 18 };
-export const RADIUS = { sm: 5, md: 6, card: 8, lg: 10 };
+export const RADIUS = { sm: 4, md: 6, card: 8, lg: 10 };
+
+const GRAPHITE = {
+  canvas: "#101012",
+  lane: "#151517",
+  card: "#1a1a1d",
+  cardHover: "#222226",
+  raised: "#26262a",
+  line: "#242428",
+  lineStrong: "#3a3a42",
+  fg: "#ededef",
+  muted: "#9c9ca4",
+  dim: "#6e6e76",
+  green: "#3ecf8e",
+  amber: "#e5a93c",
+  red: "#e5534b",
+  blue: "#5ea1f8",
+  teal: "#4fb3a5",
+  primary: "#ededef",
+  primaryFg: "#111113",
+};
+
+function isDarkHex(hex) {
+  if (typeof hex !== "string" || !/^#[0-9a-f]{6}/i.test(hex)) return true;
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b < 110;
+}
+
+let monoCache = { at: 0, font: "Menlo" };
+
+export function monoFont() {
+  const now = Date.now();
+  if (now - monoCache.at < 5000) return monoCache.font;
+  let font = "Menlo";
+  try {
+    const f = settings()?.font_family;
+    if (typeof f === "string" && f.trim()) font = f.trim();
+  } catch {}
+  monoCache = { at: now, font };
+  return font;
+}
 
 export function alpha(hex, ratio) {
   if (!hex || typeof hex !== "string" || !hex.startsWith("#")) return hex;
@@ -16,8 +58,42 @@ export function alpha(hex, ratio) {
 }
 
 export function tokens() {
-  const t = theme() ?? {};
+  let t = {};
+  try {
+    t = theme() ?? {};
+  } catch {}
+  if (isDarkHex(t.background)) {
+    const g = GRAPHITE;
+    return {
+      dark: true,
+      bg: g.canvas,
+      surface: g.card,
+      chrome: g.canvas,
+      popover: g.card,
+      raised: g.raised,
+      hover: g.cardHover,
+      selected: g.raised,
+      border: g.line,
+      borderStrong: g.lineStrong,
+      input: g.lineStrong,
+      fg: g.fg,
+      muted: g.muted,
+      dim: g.dim,
+      primary: g.primary,
+      primaryFg: g.primaryFg,
+      working: g.amber,
+      blocked: g.red,
+      done: g.blue,
+      success: g.green,
+      warning: g.amber,
+      error: g.red,
+      info: g.teal,
+      idle: g.dim,
+    };
+  }
   return {
+    dark: false,
+    borderStrong: t.input ?? t.border ?? "#c8c8ce",
     bg: t.background ?? "#141518",
     surface: t.surface ?? t.raised ?? "#1b1c20",
     chrome: t.chrome ?? "#101114",
@@ -44,20 +120,37 @@ export function tokens() {
 }
 
 export function surfaces(k = tokens()) {
+  if (k.dark) {
+    return {
+      canvas: GRAPHITE.canvas,
+      lane: GRAPHITE.lane,
+      card: GRAPHITE.card,
+      cardHover: GRAPHITE.cardHover,
+      cardSel: GRAPHITE.cardHover,
+      field: alpha(GRAPHITE.fg, 0.05),
+      line: alpha(GRAPHITE.fg, 0.08),
+      lineSoft: alpha(GRAPHITE.fg, 0.06),
+      cardLine: alpha(GRAPHITE.fg, 0.07),
+      cardLineHover: GRAPHITE.lineStrong,
+      focus: alpha(GRAPHITE.fg, 0.3),
+      company: GRAPHITE.blue,
+      personal: GRAPHITE.teal,
+    };
+  }
   return {
     canvas: k.bg,
-    lane: alpha(k.fg, 0.018),
-    card: alpha(k.fg, 0.04),
-    cardHover: alpha(k.fg, 0.065),
-    cardSel: alpha(k.fg, 0.08),
+    lane: alpha(k.fg, 0.025),
+    card: k.surface,
+    cardHover: alpha(k.fg, 0.04),
+    cardSel: alpha(k.fg, 0.06),
     field: alpha(k.fg, 0.05),
-    line: alpha(k.border, 0.35),
-    lineSoft: alpha(k.border, 0.22),
-    cardLine: alpha(k.border, 0.55),
-    cardLineHover: k.border,
-    focus: alpha(k.done, 0.55),
-    company: "#6ca4ff",
-    personal: "#5bc4b8",
+    line: alpha(k.fg, 0.08),
+    lineSoft: alpha(k.fg, 0.06),
+    cardLine: alpha(k.fg, 0.08),
+    cardLineHover: alpha(k.fg, 0.18),
+    focus: alpha(k.fg, 0.35),
+    company: "#3b82f6",
+    personal: "#0f9d8a",
   };
 }
 
@@ -104,7 +197,8 @@ export function Badge(n, { tone = null, soft = false } = {}, k = tokens()) {
     .justify_center()
     .bg(soft ? k.raised : (tone ?? k.done))
     .text_size(10)
-    .font_semibold()
+    .font_medium()
+    .font_family(monoFont())
     .text_color(soft ? k.muted : k.primaryFg)
     .child(typeof n === "number" && n > 99 ? "99+" : String(n));
 }
@@ -136,7 +230,7 @@ export function Tag(label, { tone = null, dot = null } = {}, k = tokens()) {
     .flex_none()
     .h(18)
     .px(6)
-    .gap(5)
+    .gap(4)
     .items_center()
     .rounded(4)
     .bg(bg)
@@ -230,7 +324,7 @@ export function Button(
 
 export function Segmented(id, items, activeId, onChange, k = tokens(), { fullWidth = false } = {}) {
   const s = surfaces(k);
-  let track = h_flex().id(id).flex_none().p(2).gap(2).rounded(7).bg(s.field).items_center();
+  let track = h_flex().id(id).flex_none().p(2).gap(2).rounded(8).bg(s.field).items_center();
   if (fullWidth) track = track.w_full();
 
   return track.children(
@@ -239,11 +333,11 @@ export function Segmented(id, items, activeId, onChange, k = tokens(), { fullWid
       let btn = h_flex()
         .id(`${id}-${item.id}`)
         .h(22)
-        .px(9)
-        .gap(5)
+        .px(8)
+        .gap(4)
         .items_center()
         .justify_center()
-        .rounded(5)
+        .rounded(4)
         .text_size(TEXT.sm)
         .cursor_pointer()
         .when(fullWidth || item.flex1, (e) => e.flex_1().min_w(0))
@@ -266,8 +360,8 @@ export function Pill(id, label, { active = false, color = null, icon = null, cou
   let el = h_flex()
     .id(id)
     .h(26)
-    .px(9)
-    .gap(5)
+    .px(8)
+    .gap(4)
     .items_center()
     .rounded(RADIUS.md)
     .cursor_pointer()
@@ -296,7 +390,7 @@ export function ActionBtn(id, { label = null, icon = null, tone = null, primary 
     .h(h)
     .px(px)
     .when(size === "icon", (e) => e.w(28).justify_center())
-    .gap(5)
+    .gap(4)
     .items_center()
     .rounded(RADIUS.md)
     .cursor_pointer()
@@ -312,6 +406,30 @@ export function ActionBtn(id, { label = null, icon = null, tone = null, primary 
   if (icon) el = el.child(Icon(icon, { size: size === "xs" ? 11 : 13, color: primary ? k.primaryFg : (tone ?? k.muted) }));
   if (label) el = el.child(div().child(label));
   return el;
+}
+
+export function Mono(text, { size = TEXT.xs, color = null } = {}, k = tokens()) {
+  return div()
+    .flex_none()
+    .font_family(monoFont())
+    .text_size(size)
+    .text_color(color ?? k.dim)
+    .child(String(text));
+}
+
+export function Chip(label, { mono = true, color = null } = {}, k = tokens()) {
+  const s = surfaces(k);
+  let el = h_flex()
+    .flex_none()
+    .h(16)
+    .px(4)
+    .items_center()
+    .rounded(RADIUS.sm)
+    .bg(s.field)
+    .text_size(10)
+    .text_color(color ?? k.muted);
+  if (mono) el = el.font_family(monoFont());
+  return el.child(String(label));
 }
 
 export function ageText(ts, now = Date.now()) {

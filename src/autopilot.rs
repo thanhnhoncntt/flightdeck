@@ -849,6 +849,7 @@ mod tests {
             id: "demo".into(),
             name: "Demo".into(),
             group: "Personal".into(),
+            project_key: None,
             profile: None,
             isolation,
             tracker: crate::board::TrackerKind::Local,

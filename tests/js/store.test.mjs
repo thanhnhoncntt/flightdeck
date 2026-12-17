@@ -26,6 +26,12 @@ import {
   extractIssueBadge,
   parsePlanLinesToBatch,
   resolveScreenshotPath,
+  compactScope,
+  extractTicketTokens,
+  formatCardPresentation,
+  checkoutMachines,
+  formatCheckoutSummary,
+  wsSyncBadge,
 } from "../../app/mods/flightdeck/store.js";
 
 test("buildSwarmModel builds recursive trees for both local and remote sub-sessions", () => {
@@ -905,4 +911,137 @@ test("parsePlanLinesToBatch parses scopes, needs, priority, bullets, blank lines
   assert.equal(resolveScreenshotPath("/Users/dev/shopms", "~/shots/a.png", "/Users/dev"), "/Users/dev/shots/a.png");
   assert.equal(resolveScreenshotPath("/Users/dev/shopms", "  "), null);
   assert.equal(resolveScreenshotPath("/Users/dev/shopms", null), null);
+});
+
+test("formatCardPresentation extracts issue refs, trims trailing refs from titles, and compacts scopes", () => {
+  const a = formatCardPresentation({
+    id: "FD-8",
+    title: "BL-332 guard: Playwright fails on unexpected 403 #374",
+    scopes: ["apps/admin-shadcn"],
+  });
+  assert.equal(a.cleanTitle, "BL-332 guard: Playwright fails on unexpected 403");
+  assert.equal(a.issue, "#374");
+  assert.deepEqual(a.issues, ["#374"]);
+  assert.deepEqual(a.scopeLabels, ["admin"]);
+  assert.equal(a.scopes[0].full, "apps/admin-shadcn");
+  assert.deepEqual(a.tickets.map((t) => t.key), ["BL-332"]);
+
+  const b = formatCardPresentation({
+    id: "FD-2",
+    title: "BL-326/327 document links gating #368 #369",
+    external_ref: "github:thanhnhoncntt/shopms#368",
+    tracks: [{ label: "apps/admin-shadcn" }, { label: "apps/mobile" }, { label: "packages/database" }],
+  });
+  assert.equal(b.cleanTitle, "BL-326/327 document links gating");
+  assert.deepEqual(b.issues, ["#368", "#369"]);
+  assert.deepEqual(b.scopeLabels, ["admin", "mobile", "db"]);
+  assert.deepEqual(b.tickets.map((t) => t.key), ["BL-326", "BL-327"]);
+
+  const c = formatCardPresentation({ id: "FD-1", title: "BL-263/257 app products & payroll (fix round 2) #305 #299" });
+  assert.equal(c.cleanTitle, "BL-263/257 app products & payroll (fix round 2)");
+  assert.equal(c.issue, "#305");
+
+  const plain = formatCardPresentation({ id: "FD-20", title: "Refactor login retry" });
+  assert.equal(plain.cleanTitle, "Refactor login retry");
+  assert.equal(plain.issue, null);
+  assert.deepEqual(plain.scopeLabels, []);
+  assert.equal(formatCardPresentation({ id: "X", title: "#374" }).cleanTitle, "#374");
+
+  assert.equal(compactScope("apps/api"), "api");
+  assert.equal(compactScope("packages/i18n"), "i18n");
+  assert.equal(compactScope("packages/database/"), "db");
+  assert.equal(compactScope("web"), "web");
+  assert.equal(compactScope(""), "");
+  assert.deepEqual(extractTicketTokens("no tickets here").length, 0);
+});
+
+test("resolveActiveCardAgent soft-matches ticket tokens like BL-320 to agy-rev320 inside the same workspace", () => {
+  const ws = { id: "shopms", name: "ShopMS", root: "/Users/dev/shopms", checkouts: [] };
+  const spaces = [
+    { id: "s1", name: "shopms", folder: "/Users/dev/shopms" },
+    { id: "s2", name: "other", folder: "/Users/dev/other" },
+  ];
+  const agents = [
+    { address: "nhons-macbook-pro/t4", space: "s1", tab_name: "agy-rev320", status: "working", program: { name: "agy" } },
+    { address: "t7", space: "s2", tab_name: "bl-263 fix", status: "working" },
+    { address: "t9", space: "s1", tab_name: "BL-263 payroll", status: "blocked" },
+  ];
+  const terminals = [
+    { address: "nhons-macbook-pro/t4", state: "live" },
+    { address: "nhons-macbook-pro/t4s", parent: "nhons-macbook-pro/t4", state: "live", name: "sub", status: "working" },
+    { address: "t7", state: "live" },
+    { address: "t9", state: "live" },
+  ];
+
+  const hit = resolveActiveCardAgent({ id: "FD-5", title: "BL-320 linked partner balance refresh #335" }, agents, terminals, { ws, spaces });
+  assert.equal(hit.address, "nhons-macbook-pro/t4");
+  assert.equal(hit.softMatched, true);
+  assert.equal(hit.matchedTicket, "BL-320");
+  assert.equal(hit.machine, "nhons-macbook-pro");
+  assert.equal(hit.subCount, 1);
+
+  const scoped = resolveActiveCardAgent({ id: "FD-1", title: "BL-263/257 app products" }, agents, terminals, { ws, spaces });
+  assert.equal(scoped.address, "t9", "agent in another workspace's space is ignored");
+  assert.equal(scoped.blocked, true);
+
+  assert.equal(resolveActiveCardAgent({ id: "FD-9", title: "BL-999 nothing running" }, agents, terminals, { ws, spaces }), null);
+  assert.equal(resolveActiveCardAgent({ id: "FD-5", title: "BL-320 refresh" }, agents, terminals, { ws, spaces, soft: false }), null);
+  assert.equal(
+    resolveActiveCardAgent({ id: "FD-5", title: "BL-320 refresh" }, agents, terminals, {
+      ws,
+      spaces,
+      exclude: new Set(["nhons-macbook-pro/t4"]),
+    }),
+    null,
+    "sessions explicitly linked to other cards are never soft-matched",
+  );
+
+  const explicit = resolveActiveCardAgent(
+    { id: "FD-5", title: "BL-320 refresh", tracks: [{ label: "api", terminal: "t9" }] },
+    agents,
+    terminals,
+    { ws, spaces },
+  );
+  assert.equal(explicit.address, "t9");
+  assert.equal(explicit.softMatched, undefined);
+
+  const workspaces = [
+    { ...ws, columns: [{ id: "q", kind: "queue" }, { id: "d", kind: "done" }], cards: [{ id: "FD-5", col: "q", title: "BL-320 refresh" }] },
+  ];
+  const unlinked = findUnlinkedLiveSessions(workspaces, { kind: "all" }, agents, terminals, spaces);
+  assert.ok(!unlinked.some((x) => x.address === "nhons-macbook-pro/t4"), "soft-matched session leaves the unlinked tray");
+  const doneOnly = [{ ...workspaces[0], cards: [{ id: "FD-5", col: "d", title: "BL-320 refresh" }] }];
+  const stillUnlinked = findUnlinkedLiveSessions(doneOnly, { kind: "all" }, agents, terminals, spaces);
+  assert.ok(stillUnlinked.some((x) => x.address === "nhons-macbook-pro/t4"), "done cards do not claim live sessions");
+});
+
+test("checkout helpers summarise dual-machine workspaces and sync badges", () => {
+  const ws = {
+    id: "shopms",
+    name: "ShopMS",
+    sync_mode: "hybrid",
+    sync_state: { repo: "git@github.com:me/fd-state.git", last_sync_ms: 1000, status: "synced", error: null },
+    checkouts: [
+      { machine: "nhons-macbook-pro", root: "/Users/nhon/shopms", local: false, ws_id: "shopms", online: true },
+      { machine: "mac-studio", root: "/Users/dev/osshop", local: true, ws_id: "osshop", online: true },
+    ],
+  };
+  const list = checkoutMachines(ws);
+  assert.deepEqual(list.map((m) => m.id), ["local", "nhons-macbook-pro"]);
+  assert.equal(list[0].label, "This Mac");
+  assert.equal(list[1].wsId, "shopms");
+  assert.equal(formatCheckoutSummary(ws), "2 Macs · This Mac, nhons-macbook-pro");
+  assert.deepEqual(wsSyncBadge(ws), { kind: "hybrid", label: "Hybrid synced", tone: "green", detail: "git@github.com:me/fd-state.git" });
+
+  assert.equal(wsSyncBadge({ ...ws, sync_state: { status: "error", error: "push rejected" } }).label, "Sync error");
+  assert.equal(wsSyncBadge({ ...ws, sync_state: { status: "idle" } }).label, "Hybrid");
+
+  const remote = { id: "r", sync_mode: "remote-bridge", remote_machine: "nhons-macbook-pro" };
+  assert.equal(wsSyncBadge(remote).label, "Remote · nhons-macbook-pro");
+  assert.equal(wsSyncBadge({ ...remote, remote_offline: true }).label, "Offline");
+  assert.equal(formatCheckoutSummary(remote), "nhons-macbook-pro");
+
+  assert.equal(wsSyncBadge({ id: "l", sync_mode: "local" }), null);
+  assert.equal(formatCheckoutSummary({ id: "l" }), "");
+  assert.equal(formatCheckoutSummary({ id: "one", checkouts: [{ machine: "m", local: true, root: "/x" }] }), "This Mac");
 });

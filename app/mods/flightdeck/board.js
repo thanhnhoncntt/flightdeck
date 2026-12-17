@@ -16,6 +16,9 @@ import {
   Badge,
   alpha,
   ageText,
+  Mono,
+  Chip,
+  monoFont,
 } from "./theme.js";
 import { subscribeBoard, act, startHubNow } from "./client.js";
 import { getFocusState, setFocusContext, setFollowHerdr } from "./bridge.js";
@@ -38,7 +41,10 @@ import {
   machineOf,
   gateHookLabel,
   hasPoSummary,
-  extractIssueBadge,
+  formatCardPresentation,
+  checkoutMachines,
+  formatCheckoutSummary,
+  wsSyncBadge,
   parsePlanLinesToBatch,
   resolveScreenshotPath,
 } from "./store.js";
@@ -183,6 +189,9 @@ export default class BoardView {
     this.expandedSessionAddrs = new Set();
     this.runTool = "claude";
     this.runMachine = "local";
+    this.viewMode = "board";
+    this.stageFilter = null;
+    this.liveCtx = { spaces: [], explicit: new Set() };
     this.stagePickerOpen = false;
     this.showAllActivity = new Set();
     this.expandedSteps = new Set();
@@ -327,6 +336,7 @@ export default class BoardView {
     const followHerdr = !fromHerdr && nextCtx.kind !== "ws" ? false : null;
     setFocusContext(nextCtx, { followHerdr });
     this.selectedScope = "all";
+    this.stageFilter = null;
     this.colDraft = null;
     this.colEditWsId = null;
     this.planningForWsId = null;
@@ -659,8 +669,43 @@ export default class BoardView {
     this.runAction(`Resume ${cardId}`, "board.resume_card", { workspace_id: wsId, card_id: cardId }, cx);
   }
 
+  runMachineChoices(ws) {
+    const checkouts = checkoutMachines(ws);
+    if (checkouts.length > 1) {
+      return checkouts.map((m) => ({
+        id: m.id,
+        label: m.online ? m.label : `${m.label} offline`,
+        tooltip: [m.root ? shortenPath(m.root) : null, m.online ? null : "Offline"].filter(Boolean).join(" · ") || null,
+      }));
+    }
+    const localId = this.data?.machine?.machine_id ?? null;
+    return [
+      { id: "local", label: "This Mac", tooltip: localId || null },
+      ...(machines() ?? [])
+        .map((m) => m?.name)
+        .filter((n) => n && n !== localId)
+        .map((n) => ({ id: n, label: n })),
+    ];
+  }
+
+  runMachineFor(ws) {
+    const choices = this.runMachineChoices(ws);
+    if (choices.some((c) => c.id === this.runMachine)) return this.runMachine;
+    return choices[0]?.id ?? "local";
+  }
+
+  trunkFor(ws, scope) {
+    const repos = Array.isArray(ws?.repos) ? ws.repos : [];
+    const needle = String(scope ?? "").replace(/\/+$/, "");
+    const repo =
+      repos.find((r) => r?.name === needle || String(r?.path ?? "").replace(/\/+$/, "") === needle) ??
+      (repos.length === 1 ? repos[0] : null);
+    return repo?.target || "master";
+  }
+
   launchAgentForCard(ws, card, cx) {
-    const machineArg = this.runMachine === "local" ? null : this.runMachine;
+    const chosen = this.runMachineFor(ws);
+    const machineArg = chosen === "local" ? null : chosen;
     const args = { workspace_id: ws.id, card_id: card.id, tool: this.runTool };
     if (machineArg) args.machine = machineArg;
     this.runAction(`Start ${this.runTool}`, "board.prepare_run", args, cx, (res) => {
@@ -689,6 +734,7 @@ export default class BoardView {
     this.view = "board";
     this.openMenu = null;
     this.composeColId = colId;
+    if (this.stageFilter && this.stageFilter !== colId) this.stageFilter = null;
     if (resolved.isMulti) {
       this.composeWsId =
         this.composeWsId && resolved.list.some((w) => w.id === this.composeWsId)
@@ -912,6 +958,33 @@ export default class BoardView {
     else run("terminal.peek", { terminal: session.address });
   }
 
+  cardAgent(ws, card, col, liveAgents, liveTerms) {
+    return resolveActiveCardAgent(card, liveAgents, liveTerms, {
+      ws,
+      spaces: this.liveCtx.spaces,
+      soft: col?.kind !== "done",
+      exclude: this.liveCtx.explicit,
+    });
+  }
+
+  selectCard(ws, card, cx, { toggle = true } = {}) {
+    const already = this.selectedCard?.wsId === ws.id && this.selectedCard?.cardId === card.id;
+    if (already && toggle) {
+      this.selectedCard = null;
+    } else {
+      this.selectedCard = { wsId: ws.id, cardId: card.id };
+      this.colDraft = null;
+      this.colEditWsId = null;
+      this.planningForWsId = null;
+      this.bounceForKey = null;
+      this.runPickerForKey = null;
+      this.linkPickerForKey = null;
+      this.stagePickerOpen = false;
+    }
+    this.openMenu = null;
+    cx.notify();
+  }
+
   linkSessionToCard(ws, card, session, cx) {
     if (!ws || !card || !session?.address) return;
     this.linkPickerForKey = null;
@@ -989,6 +1062,14 @@ export default class BoardView {
     const liveSpaces = spaces() ?? [];
 
     this.syncHerdrSpace(workspaces);
+    const explicit = new Set();
+    for (const w of workspaces) {
+      for (const c of w.cards ?? []) {
+        for (const tr of c.tracks ?? []) if (tr?.terminal) explicit.add(tr.terminal);
+        if (c.agent?.terminal) explicit.add(c.agent.terminal);
+      }
+    }
+    this.liveCtx = { spaces: liveSpaces, explicit };
     const resolved = this.resolveContext(workspaces);
     const needsQueue = buildNeedsQueue(d, resolved.ctx, liveAgents, liveTerms);
     const unlinkedSessions = findUnlinkedLiveSessions(workspaces, resolved.ctx, liveAgents, liveTerms, liveSpaces);
@@ -1023,6 +1104,7 @@ export default class BoardView {
           .when(activeOverlaps.length > 0, (r) =>
             r.child(this.renderOverlapBanner(activeOverlaps, k)),
           )
+          .child(this.renderPipelineStrip(resolved, liveAgents, liveTerms, k, s, cx))
           .child(this.renderBoardBody(workspaces, resolved, liveAgents, liveTerms, unlinkedSessions, k, s, cx))
           .when(unlinkedSessions.length > 0, (r) =>
             r.child(this.renderLiveSessionsTray(workspaces, resolved, unlinkedSessions, k, s, cx)),
@@ -1146,11 +1228,11 @@ export default class BoardView {
                 v_flex()
                   .flex_1()
                   .min_w(0)
-                  .gap(5)
+                  .gap(4)
                   .child(
                     div()
                       .text_size(TEXT.xl)
-                      .font_semibold()
+                      .font_medium()
                       .child(hasExisting ? "Projects & Boards" : "Set up a board for a project"),
                   )
                   .child(
@@ -1191,7 +1273,7 @@ export default class BoardView {
               v_flex()
                 .flex_none()
                 .gap(6)
-                .child(div().text_size(TEXT.xs).font_semibold().text_color(k.dim).child("Registered boards"))
+                .child(div().text_size(TEXT.xs).font_medium().text_color(k.dim).child("Registered boards"))
                 .child(
                   v_flex()
                     .flex_none()
@@ -1227,7 +1309,7 @@ export default class BoardView {
                                       k,
                                     ),
                                   )
-                                  .when(Boolean(w.is_demo), (h) => h.child(Tag("demo", {}, k)))
+                                  .when(Boolean(w.is_demo), (h) => h.child(Tag("Demo", {}, k)))
                                   .when(Boolean(w.remote_machine), (h) =>
                                     h.child(
                                       h_flex()
@@ -1281,7 +1363,7 @@ export default class BoardView {
                 .flex_none()
                 .gap(4)
                 .when(hasExisting, (box) =>
-                  box.child(div().text_size(TEXT.xs).font_semibold().text_color(k.dim).child("Local Spaces without a board")),
+                  box.child(div().text_size(TEXT.xs).font_medium().text_color(k.dim).child("Local Spaces without a board")),
                 )
                 .children(
                   unregLocals.map((sp, idx) => {
@@ -1357,7 +1439,7 @@ export default class BoardView {
                 .border_1()
                 .border_color(s.cardLine)
                 .child(div().text_size(TEXT.base).font_medium().child("No local Herdr Spaces open yet"))
-                .child(div().text_size(TEXT.xs).text_color(k.dim).child("Pick any local folder below or launch the demo board to explore.")),
+                .child(div().text_size(TEXT.xs).text_color(k.dim).child("Pick a local folder below or try the demo board")),
             ),
           )
           .when(Boolean(targetDir && !selHasBoard), (v) =>
@@ -1470,7 +1552,7 @@ export default class BoardView {
                   h_flex()
                     .gap(8)
                     .items_center()
-                    .child(div().flex_1().text_size(TEXT.xs).font_semibold().text_color(k.dim).child("Add a local project folder"))
+                    .child(div().flex_1().text_size(TEXT.xs).font_medium().text_color(k.dim).child("Add a local project folder"))
                     .when(Boolean(customDir && selReport?.summary), (h) =>
                       h.child(div().text_size(TEXT.xs).text_color(k.muted).child(selReport.summary)),
                     ),
@@ -1704,9 +1786,9 @@ export default class BoardView {
                                   .id(`bd-ob-bridge-mach-${mach}`)
                                   .h(22)
                                   .px(8)
-                                  .gap(5)
+                                  .gap(4)
                                   .items_center()
-                                  .rounded(5)
+                                  .rounded(4)
                                   .cursor_pointer()
                                   .bg(on ? k.raised : s.field)
                                   .text_size(TEXT.xs)
@@ -1736,7 +1818,7 @@ export default class BoardView {
                                   .h(22)
                                   .px(7)
                                   .items_center()
-                                  .rounded(5)
+                                  .rounded(4)
                                   .cursor_pointer()
                                   .bg(s.field)
                                   .text_size(TEXT.xs)
@@ -1855,9 +1937,9 @@ export default class BoardView {
       .h(30)
       .pl(10)
       .pr(8)
-      .gap(7)
+      .gap(8)
       .items_center()
-      .rounded(7)
+      .rounded(8)
       .bg(this.openMenu === "ctx" ? k.raised : s.field)
       .cursor_pointer()
       .hover((st) => st.bg(k.raised))
@@ -1867,12 +1949,17 @@ export default class BoardView {
           .child(div().text_size(TEXT.xs).font_medium().text_color(k.dim).child(meta.group))
           .child(div().text_size(TEXT.xs).text_color(k.border).child("/")),
       )
-      .child(div().text_size(TEXT.base).font_semibold().text_color(k.fg).child(meta.title))
-      .when(!isMulti && Boolean(singleWs?.remote_machine), (h) =>
+      .child(div().text_size(TEXT.base).font_medium().text_color(k.fg).child(meta.title))
+      .when(!isMulti && checkoutMachines(singleWs).length > 1, (h) =>
         h
-          .child(Icon("server", { size: 11, color: singleWs.remote_offline ? k.dim : k.muted }))
+          .child(Icon(singleWs.sync_mode === "hybrid" ? "refresh-cw" : "server", { size: 12, color: k.dim }))
+          .child(div().text_size(TEXT.xs).text_color(k.dim).child(`${checkoutMachines(singleWs).length} Macs`)),
+      )
+      .when(!isMulti && checkoutMachines(singleWs).length <= 1 && Boolean(singleWs?.remote_machine), (h) =>
+        h
+          .child(Icon("server", { size: 12, color: singleWs.remote_offline ? k.dim : k.muted }))
           .child(div().text_size(TEXT.xs).text_color(k.dim).child(singleWs.remote_machine))
-          .when(Boolean(singleWs.remote_offline), (h2) => h2.child(Tag("offline", {}, k))),
+          .when(Boolean(singleWs.remote_offline), (h2) => h2.child(Tag("Offline", {}, k))),
       )
       .child(Icon("chevron-down", { size: 12, color: k.dim }));
 
@@ -1917,7 +2004,7 @@ export default class BoardView {
             .id(`bd-top-autopilot-${singleWs.id}`)
             .flex_none()
             .h(26)
-            .px(9)
+            .px(8)
             .gap(6)
             .items_center()
             .rounded(6)
@@ -1997,7 +2084,7 @@ export default class BoardView {
       .w(300)
       .p(6)
       .gap(2)
-      .rounded(9)
+      .rounded(10)
       .bg(k.surface)
       .border_1()
       .border_color(k.border)
@@ -2022,7 +2109,7 @@ export default class BoardView {
         h_flex()
           .id("bd-ctx-follow")
           .h(30)
-          .px(9)
+          .px(8)
           .gap(8)
           .items_center()
           .rounded(6)
@@ -2053,7 +2140,7 @@ export default class BoardView {
               .when(!followHerdr, (sw) =>
                 sw.bg(k.raised).border_1().border_color(k.border),
               )
-              .child(div().size(9).rounded(5).bg(followHerdr ? k.done : k.dim)),
+              .child(div().size(9).rounded(4).bg(followHerdr ? k.done : k.dim)),
           ),
       )
       .children(
@@ -2066,11 +2153,11 @@ export default class BoardView {
             div().h(1).my(4).bg(s.lineSoft),
             h_flex()
               .id(`bd-ctx-grp-${groupName}`)
-              .px(9)
-              .py(5)
+              .px(8)
+              .py(4)
               .gap(6)
               .items_center()
-              .rounded(5)
+              .rounded(4)
               .cursor_pointer()
               .hover((st) => st.bg(s.field))
               .on_click((_e, cx) => this.applyContext({ kind: "group", group: groupName }, cx))
@@ -2091,11 +2178,14 @@ export default class BoardView {
               const active = ctx.kind === "ws" && ctx.wsId === w.id;
               const wn = needsQueue.counts.byWorkspace[w.id] ?? 0;
               const isRemote = Boolean(w.remote_machine);
+              const multi = checkoutMachines(w).length > 1;
+              const subtitle = multi ? checkoutMachines(w).map((m) => m.label).join(" · ") : isRemote ? w.remote_machine : "";
+              const hybrid = w.sync_mode === "hybrid";
               return h_flex()
                 .id(`bd-ctx-ws-${w.id}`)
-                .min_h(isRemote ? 38 : 30)
-                .py(isRemote ? 4 : 0)
-                .px(9)
+                .min_h(subtitle ? 40 : 32)
+                .py(subtitle ? 4 : 0)
+                .px(8)
                 .gap(8)
                 .items_center()
                 .rounded(6)
@@ -2110,18 +2200,18 @@ export default class BoardView {
                     .min_w(0)
                     .gap(1)
                     .child(div().truncate().text_size(TEXT.sm).text_color(k.fg).child(w.name))
-                    .when(isRemote, (v) =>
+                    .when(Boolean(subtitle), (v) =>
                       v.child(
                         h_flex()
                           .gap(4)
                           .items_center()
-                          .child(Icon("server", { size: 10, color: k.dim }))
-                          .child(div().truncate().text_size(10).text_color(k.dim).child(w.remote_machine)),
+                          .child(Icon(hybrid ? "refresh-cw" : "server", { size: 10, color: k.dim }))
+                          .child(div().truncate().text_size(TEXT.xs).text_color(k.dim).child(subtitle)),
                       ),
                     ),
                 )
-                .when(Boolean(w.is_demo), (h) => h.child(Tag("demo", {}, k)))
-                .when(Boolean(isRemote && w.remote_offline), (h) => h.child(Tag("offline", {}, k)))
+                .when(Boolean(w.is_demo), (h) => h.child(Tag("Demo", {}, k)))
+                .when(Boolean(isRemote && w.remote_offline), (h) => h.child(Tag("Offline", {}, k)))
                 .when(wn > 0, (h) => h.child(Badge(wn, { soft: !active }, k)))
                 .when(active, (h) => h.child(Icon("check", { size: 12, color: k.done })));
             }),
@@ -2133,7 +2223,7 @@ export default class BoardView {
         h_flex()
           .id("bd-ctx-add-project")
           .h(30)
-          .px(9)
+          .px(8)
           .gap(8)
           .items_center()
           .rounded(6)
@@ -2152,7 +2242,7 @@ export default class BoardView {
           h_flex()
             .id("bd-ctx-clear-demo")
             .h(30)
-            .px(9)
+            .px(8)
             .gap(8)
             .items_center()
             .rounded(6)
@@ -2180,7 +2270,7 @@ export default class BoardView {
       .w(248)
       .p(6)
       .gap(2)
-      .rounded(9)
+      .rounded(10)
       .bg(k.surface)
       .border_1()
       .border_color(k.border)
@@ -2190,7 +2280,7 @@ export default class BoardView {
             h_flex()
               .id("bd-more-autopilot")
               .h(30)
-              .px(9)
+              .px(8)
               .gap(8)
               .items_center()
               .rounded(6)
@@ -2211,7 +2301,7 @@ export default class BoardView {
                     sw.justify_end().bg(alpha(k.success, 0.28)).border_1().border_color(alpha(k.success, 0.6)),
                   )
                   .when(!apOn, (sw) => sw.bg(k.raised).border_1().border_color(k.border))
-                  .child(div().size(9).rounded(5).bg(apOn ? k.success : k.dim)),
+                  .child(div().size(9).rounded(4).bg(apOn ? k.success : k.dim)),
               ),
           )
           .when(apOn, (v2) =>
@@ -2219,7 +2309,7 @@ export default class BoardView {
               h_flex()
                 .id("bd-more-autopilot-tick")
                 .h(30)
-                .px(9)
+                .px(8)
                 .gap(8)
                 .items_center()
                 .rounded(6)
@@ -2235,7 +2325,7 @@ export default class BoardView {
               h_flex()
                 .id("bd-more-sync-gh")
                 .h(30)
-                .px(9)
+                .px(8)
                 .gap(8)
                 .items_center()
                 .rounded(6)
@@ -2253,7 +2343,7 @@ export default class BoardView {
           h_flex()
             .id("bd-more-plan-split")
             .h(30)
-            .px(9)
+            .px(8)
             .gap(8)
             .items_center()
             .rounded(6)
@@ -2270,7 +2360,7 @@ export default class BoardView {
           h_flex()
             .id("bd-more-add-col")
             .h(30)
-            .px(9)
+            .px(8)
             .gap(8)
             .items_center()
             .rounded(6)
@@ -2285,7 +2375,7 @@ export default class BoardView {
         h_flex()
           .id("bd-more-overlaps")
           .h(30)
-          .px(9)
+          .px(8)
           .gap(8)
           .items_center()
           .rounded(6)
@@ -2307,7 +2397,7 @@ export default class BoardView {
         h_flex()
           .id("bd-more-add-project")
           .h(30)
-          .px(9)
+          .px(8)
           .gap(8)
           .items_center()
           .rounded(6)
@@ -2326,7 +2416,7 @@ export default class BoardView {
           h_flex()
             .id("bd-more-clear-demo")
             .h(30)
-            .px(9)
+            .px(8)
             .gap(8)
             .items_center()
             .rounded(6)
@@ -2341,7 +2431,7 @@ export default class BoardView {
       .child(
         h_flex()
           .h(28)
-          .px(9)
+          .px(8)
           .gap(8)
           .items_center()
           .child(Icon("server", { size: 12, color: heavyLocked ? k.working : k.dim }))
@@ -2373,7 +2463,7 @@ export default class BoardView {
           .truncate()
           .text_size(TEXT.xs)
           .text_color(k.dim)
-          .child(`Unified view (${meta.sub}) — mapped to 4 standard stages. Pick a project in the switcher for its custom columns.`),
+          .child(`Unified view · ${meta.sub} · 4 standard stages, pick a project for its own columns`),
       );
   }
 
@@ -2397,15 +2487,240 @@ export default class BoardView {
       );
   }
 
+  computeLanes(resolved) {
+    const { isMulti, singleWs, list } = resolved;
+    if (!isMulti && singleWs) {
+      const visibleCards = filterBoardCards(singleWs.cards ?? [], this.selectedScope);
+      const overlapSet = new Set((singleWs.overlaps ?? []).flatMap((o) => o.cards ?? []));
+      return (singleWs.columns ?? []).map((col) => ({
+        lane: col,
+        entries: visibleCards
+          .filter((c) => c.col === col.id)
+          .map((card) => ({ ws: singleWs, card, col, hasOverlap: overlapSet.has(card.id) })),
+      }));
+    }
+    return CANONICAL_LANES.map((lane) => {
+      const entries = [];
+      for (const ws of list) {
+        const colById = new Map((ws.columns ?? []).map((c) => [c.id, c]));
+        const overlapSet = new Set((ws.overlaps ?? []).flatMap((o) => o.cards ?? []));
+        for (const card of ws.cards ?? []) {
+          const col = colById.get(card.col) ?? { id: card.col, name: card.col, kind: "queue" };
+          if (col.kind === lane.kind) entries.push({ ws, card, col, hasOverlap: overlapSet.has(card.id) });
+        }
+      }
+      return { lane, entries };
+    });
+  }
+
+  selectedEntryIn(list) {
+    if (!this.selectedCard) return null;
+    const ws = list.find((w) => w.id === this.selectedCard.wsId);
+    const card = ws?.cards?.find((c) => c.id === this.selectedCard.cardId) ?? null;
+    return ws && card ? { ws, card } : null;
+  }
+
+  cardState(card, col, liveAgent, hasOverlap = false) {
+    if (col?.kind === "done") return null;
+    const hold = (typeof card.hold_reason === "string" ? card.hold_reason.trim() : card.hold_reason) || null;
+    const pending = countPendingDecisions(card);
+    if (hold && pending === 0) return { label: "Held", tone: "red", kind: "held" };
+    if (card.stale_evidence) return { label: "Stale", tone: "amber", kind: "stale" };
+    if (pending > 0) return { label: "Decision", tone: "blue", kind: "decision" };
+    if (col?.kind === "gate" && !(liveAgent?.live && liveAgent.working)) return { label: "Gate", tone: "blue", kind: "gate" };
+    if (hasOverlap) return { label: "Overlap", tone: "amber", kind: "overlap" };
+    return null;
+  }
+
+  agentStatusWord(agent) {
+    if (agent.blocked) return "needs you";
+    if (agent.working) return "working";
+    if (agent.status === "done") return agent.since ? `done ${ageText(agent.since)}` : "done";
+    return agent.live ? "idle" : "linked";
+  }
+
+  agentMachineLabel(ws, agent) {
+    if (agent.machine) return agent.machine;
+    return (ws.checkouts ?? []).length > 1 ? "This Mac" : null;
+  }
+
+  renderPipelineStrip(resolved, liveAgents, liveTerms, k, s, cx) {
+    const { isMulti, singleWs, list } = resolved;
+    const lanes = this.computeLanes(resolved);
+    if (this.stageFilter && !lanes.some((l) => l.lane.id === this.stageFilter)) this.stageFilter = null;
+    const sel = this.selectedEntryIn(list);
+    let selLaneId = null;
+    if (sel) {
+      const selCol = (sel.ws.columns ?? []).find((c) => c.id === sel.card.col);
+      selLaneId = isMulti ? (CANONICAL_LANES.find((l) => l.kind === (selCol?.kind ?? "queue"))?.id ?? null) : sel.card.col;
+    }
+    const badge = !isMulti && singleWs ? wsSyncBadge(singleWs) : null;
+    const checkoutSummary = !isMulti && singleWs && (singleWs.checkouts ?? []).length > 1 ? formatCheckoutSummary(singleWs) : "";
+
+    const stages = [];
+    lanes.forEach(({ lane, entries }, idx) => {
+      if (idx > 0) {
+        stages.push(div().flex_none().text_size(TEXT.xs).text_color(k.dim).child("→"));
+      }
+      const active = this.stageFilter === lane.id;
+      const isSel = selLaneId === lane.id;
+      const count = entries.length;
+      stages.push(
+        h_flex()
+          .id(`bd-pipe-${lane.id}`)
+          .flex_none()
+          .h(24)
+          .px(8)
+          .gap(6)
+          .items_center()
+          .rounded(6)
+          .border_1()
+          .border_color(isSel ? s.focus : alpha(k.fg, 0))
+          .cursor_pointer()
+          .when(active, (e) => e.bg(k.raised))
+          .when(!active, (e) => e.hover((st) => st.bg(s.field)))
+          .tooltip(active ? "Show all stages" : `Show only ${lane.name}`)
+          .on_click((_e, cx) => {
+            this.stageFilter = this.stageFilter === lane.id ? null : lane.id;
+            cx.notify();
+          })
+          .child(Dot(kindColor(lane.kind, k), 6))
+          .child(div().text_size(TEXT.sm).text_color(active || isSel ? k.fg : k.muted).child(lane.name))
+          .child(Mono(String(count), { color: count ? k.muted : k.dim }, k))
+          .when(isSel, (e) => e.child(Chip(sel.card.id, { color: k.fg }, k))),
+      );
+    });
+
+    return h_flex()
+      .flex_none()
+      .h(36)
+      .px(16)
+      .gap(12)
+      .items_center()
+      .border_b_1()
+      .border_color(s.lineSoft)
+      .bg(s.canvas)
+      .child(
+        h_flex()
+          .id("bd-pipeline")
+          .flex_1()
+          .min_w(0)
+          .h_full()
+          .gap(4)
+          .items_center()
+          .overflow_x_scrollbar()
+          .children(stages),
+      )
+      .when(Boolean(this.stageFilter), (h) =>
+        h.child(
+          Button(
+            "bd-pipe-clear",
+            {
+              label: "All stages",
+              icon: "x",
+              variant: "ghost",
+              size: "sm",
+              tooltip: "Clear stage filter",
+              onClick: (_e, cx) => {
+                this.stageFilter = null;
+                cx.notify();
+              },
+            },
+            k,
+          ),
+        ),
+      )
+      .when(Boolean(checkoutSummary), (h) =>
+        h.child(
+          h_flex()
+            .id("bd-pipe-checkouts")
+            .flex_none()
+            .gap(6)
+            .items_center()
+            .tooltip(
+              checkoutMachines(singleWs)
+                .map((m) => `${m.label}${m.root ? ` · ${shortenPath(m.root)}` : ""}${m.online ? "" : " (offline)"}`)
+                .join("\n"),
+            )
+            .child(Icon("server", { size: 12, color: k.dim }))
+            .child(div().text_size(TEXT.xs).text_color(k.dim).child(checkoutSummary)),
+        ),
+      )
+      .when(Boolean(badge) && badge?.kind === "hybrid", (h) =>
+        h.child(
+          h_flex()
+            .id("bd-sync-state")
+            .flex_none()
+            .h(24)
+            .px(8)
+            .gap(6)
+            .items_center()
+            .rounded(6)
+            .cursor_pointer()
+            .hover((st) => st.bg(s.field))
+            .tooltip(
+              [
+                badge.detail ? `State repo ${badge.detail}` : "State repo",
+                singleWs.sync_state?.last_sync_ms ? `Last sync ${ageText(singleWs.sync_state.last_sync_ms)} ago` : null,
+                "Click to sync now",
+              ]
+                .filter(Boolean)
+                .join("\n"),
+            )
+            .on_click((_e, cx) => this.syncBoardState(singleWs, cx))
+            .child(Dot(badge.tone === "red" ? k.error : badge.tone === "green" ? k.success : k.dim, 6))
+            .child(div().text_size(TEXT.xs).text_color(badge.tone === "red" ? k.error : k.muted).child(this.busy === "Sync state" ? "Syncing" : badge.label))
+            .child(Icon("refresh-cw", { size: 12, color: k.dim })),
+        ),
+      )
+      .when(Boolean(badge) && badge?.kind === "remote", (h) =>
+        h.child(
+          h_flex()
+            .id("bd-remote-chip")
+            .flex_none()
+            .gap(6)
+            .items_center()
+            .tooltip(badge.label === "Offline" ? `${badge.detail} is offline, showing last known state` : `Board lives on ${badge.detail}`)
+            .child(Icon("server", { size: 12, color: badge.tone === "red" ? k.error : k.dim }))
+            .child(div().text_size(TEXT.xs).text_color(badge.tone === "red" ? k.error : k.dim).child(badge.label === "Offline" ? `${badge.detail} offline` : badge.detail)),
+        ),
+      )
+      .child(
+        Segmented(
+          "bd-view-mode",
+          [
+            { id: "board", label: "Board", tooltip: "Columns by stage" },
+            { id: "list", label: "List", tooltip: "Rows grouped by stage" },
+          ],
+          this.viewMode,
+          (id, cx) => {
+            this.viewMode = id;
+            cx.notify();
+          },
+          k,
+        ),
+      );
+  }
+
+  syncBoardState(ws, cx) {
+    if (!ws?.id || this.busy) return;
+    this.runAction("Sync state", "board.sync_state", { workspace_id: ws.id }, cx, (res) => {
+      if (!res?.note) {
+        const r = res?.report ?? res ?? {};
+        const pulled = Number(r.pulled) || 0;
+        const pushed = Number(r.pushed) || 0;
+        this.toast = `Synced ${ws.name}: ${pulled} pulled, ${pushed} pushed`;
+      }
+    });
+  }
+
   renderBoardBody(workspaces, resolved, liveAgents, liveTerms, unlinkedSessions, k, s, cx) {
     const { isMulti, singleWs, list } = resolved;
 
     let selectedEntry = null;
     if (this.selectedCard) {
-      const ws = list.find((w) => w.id === this.selectedCard.wsId);
-      const card = ws?.cards?.find((c) => c.id === this.selectedCard.cardId) ?? null;
-      if (ws && card) selectedEntry = { ws, card };
-      else if (!this.pendingFocusWsId || this.pendingFocusWsId !== this.selectedCard.wsId) this.selectedCard = null;
+      selectedEntry = this.selectedEntryIn(list);
+      if (!selectedEntry && (!this.pendingFocusWsId || this.pendingFocusWsId !== this.selectedCard.wsId)) this.selectedCard = null;
     }
 
     const editingCol =
@@ -2424,55 +2739,30 @@ export default class BoardView {
       : null;
     if (!planningWs && this.planningForWsId) this.planningForWsId = null;
 
-    let lanes = [];
-    if (!isMulti && singleWs) {
-      const visibleCards = filterBoardCards(singleWs.cards ?? [], this.selectedScope);
-      const overlapSet = new Set((singleWs.overlaps ?? []).flatMap((o) => o.cards ?? []));
-      lanes = (singleWs.columns ?? []).map((col) => ({
-        lane: col,
-        entries: visibleCards
-          .filter((c) => c.col === col.id)
-          .map((card) => ({ ws: singleWs, card, col, hasOverlap: overlapSet.has(card.id) })),
-      }));
-    } else {
-      lanes = CANONICAL_LANES.map((lane) => {
-        const entries = [];
-        for (const ws of list) {
-          const colById = new Map((ws.columns ?? []).map((c) => [c.id, c]));
-          const overlapSet = new Set((ws.overlaps ?? []).flatMap((o) => o.cards ?? []));
-          for (const card of ws.cards ?? []) {
-            const col = colById.get(card.col) ?? { id: card.col, name: card.col, kind: "queue" };
-            if (col.kind === lane.kind) {
-              entries.push({ ws, card, col, hasOverlap: overlapSet.has(card.id) });
-            }
-          }
-        }
-        return { lane, entries };
-      });
-    }
+    const allLanes = this.computeLanes(resolved);
+    const lanes = this.stageFilter ? allLanes.filter((l) => l.lane.id === this.stageFilter) : allLanes;
+
+    const main =
+      this.viewMode === "list"
+        ? this.renderListView(lanes, resolved, liveAgents, liveTerms, k, s, cx)
+        : h_flex()
+            .id("bd-lanes")
+            .flex_1()
+            .min_w(0)
+            .h_full()
+            .min_h(0)
+            .items_stretch()
+            .p(12)
+            .gap(8)
+            .overflow_x_scrollbar()
+            .children(lanes.map(({ lane, entries }) => this.renderLane(lane, entries, resolved, liveAgents, liveTerms, k, s, cx)));
 
     return h_flex()
       .flex_1()
       .min_h(0)
       .items_stretch()
       .overflow_hidden()
-      .child(
-        h_flex()
-          .id("bd-lanes")
-          .flex_1()
-          .min_w(0)
-          .h_full()
-          .min_h(0)
-          .items_stretch()
-          .p(16)
-          .gap(12)
-          .overflow_x_scrollbar()
-          .children(
-            lanes.map(({ lane, entries }) =>
-              this.renderLane(lane, entries, resolved, liveAgents, liveTerms, k, s, cx),
-            ),
-          ),
-      )
+      .child(main)
       .when(Boolean(editingCol), (row) =>
         row.child(this.renderColumnSettings(singleWs, k, s, cx)),
       )
@@ -2481,6 +2771,126 @@ export default class BoardView {
       )
       .when(!editingCol && !planningWs && Boolean(selectedEntry), (row) =>
         row.child(this.renderCardInspector(selectedEntry.ws, selectedEntry.card, liveAgents, liveTerms, unlinkedSessions, k, s, cx)),
+      );
+  }
+
+  renderListView(lanes, resolved, liveAgents, liveTerms, k, s, cx) {
+    const { isMulti } = resolved;
+    return v_flex()
+      .id("bd-list")
+      .flex_1()
+      .min_w(0)
+      .h_full()
+      .min_h(0)
+      .px(16)
+      .pt(12)
+      .pb(24)
+      .gap(20)
+      .overflow_y_scrollbar()
+      .children(
+        lanes.map(({ lane, entries }) =>
+          v_flex()
+            .id(`bd-list-sec-${lane.id}`)
+            .flex_none()
+            .gap(6)
+            .child(
+              h_flex()
+                .flex_none()
+                .h(24)
+                .px(4)
+                .gap(8)
+                .items_center()
+                .child(Dot(kindColor(lane.kind, k), 6))
+                .child(div().text_size(TEXT.sm).font_medium().text_color(k.muted).child(lane.name))
+                .child(Mono(String(entries.length), {}, k))
+                .child(div().flex_1())
+                .when(lane.kind === "queue", (h) =>
+                  h.child(
+                    Button(
+                      `bd-list-plus-${lane.id}`,
+                      {
+                        icon: "plus",
+                        variant: "ghost",
+                        size: "icon-sm",
+                        tooltip: "New task here",
+                        onClick: (_e, cx) => this.openComposer(lane.id, resolved, cx),
+                      },
+                      k,
+                    ),
+                  ),
+                ),
+            )
+            .when(this.composeColId === lane.id, (v) => v.child(this.renderInlineComposer(resolved.list, isMulti, k, s, cx)))
+            .child(
+              v_flex()
+                .flex_none()
+                .rounded(8)
+                .bg(s.card)
+                .border_1()
+                .border_color(s.cardLine)
+                .overflow_hidden()
+                .when(entries.length === 0, (v) =>
+                  v.child(h_flex().h(36).px(12).items_center().text_size(TEXT.sm).text_color(k.dim).child("No tasks")),
+                )
+                .children(entries.map((entry, idx) => this.renderListRow(entry, idx === entries.length - 1, isMulti, liveAgents, liveTerms, k, s, cx))),
+            ),
+        ),
+      );
+  }
+
+  renderListRow(entry, isLast, isMulti, liveAgents, liveTerms, k, s, cx) {
+    const { ws, card, col, hasOverlap } = entry;
+    const selected = Boolean(this.selectedCard && this.selectedCard.wsId === ws.id && this.selectedCard.cardId === card.id);
+    const pres = formatCardPresentation(card);
+    const isDone = col.kind === "done";
+    const liveAgent = this.cardAgent(ws, card, col, liveAgents, liveTerms);
+    const state = this.cardState(card, col, liveAgent, hasOverlap);
+    const machineLabel = liveAgent ? this.agentMachineLabel(ws, liveAgent) : null;
+
+    return h_flex()
+      .id(`bd-row-${ws.id}-${card.id}`)
+      .flex_none()
+      .h(38)
+      .px(12)
+      .gap(12)
+      .items_center()
+      .when(!isLast, (r) => r.border_b_1().border_color(s.lineSoft))
+      .bg(selected ? s.cardSel : alpha(k.fg, 0))
+      .cursor_pointer()
+      .hover((st) => st.bg(selected ? s.cardSel : s.cardHover))
+      .on_click((_e, cx) => this.selectCard(ws, card, cx))
+      .child(div().w(56).flex_none().child(Mono(card.id, { color: k.dim }, k)))
+      .child(div().w(48).flex_none().when(Boolean(pres.issue), (d) => d.child(Chip(pres.issue, {}, k))))
+      .when(isMulti, (r) => r.child(SquareMark(workspaceColor(ws), 7)))
+      .child(div().flex_1().min_w(0).truncate().text_size(TEXT.base).text_color(isDone ? k.dim : k.fg).child(pres.cleanTitle))
+      .child(
+        h_flex()
+          .w(120)
+          .flex_none()
+          .gap(4)
+          .justify_end()
+          .children(pres.scopes.slice(0, 2).map((sc) => Chip(sc.short, { mono: false }, k)))
+          .when(pres.scopes.length > 2, (h) => h.child(Mono(`+${pres.scopes.length - 2}`, {}, k))),
+      )
+      .child(
+        h_flex()
+          .w(200)
+          .flex_none()
+          .gap(6)
+          .items_center()
+          .when(Boolean(liveAgent), (h) =>
+            h
+              .child(Dot(liveAgent.blocked ? k.error : liveAgent.working ? k.working : k.dim, 6))
+              .child(div().min_w(0).truncate().text_size(TEXT.sm).text_color(k.muted).child(liveAgent.name))
+              .when(Boolean(machineLabel), (h2) => h2.child(div().flex_none().text_size(TEXT.xs).text_color(k.dim).child(machineLabel))),
+          ),
+      )
+      .child(
+        h_flex()
+          .w(72)
+          .flex_none()
+          .justify_end()
+          .when(Boolean(state), (h) => h.child(Tag(state.label, { tone: state.tone }, k))),
       );
   }
 
@@ -2548,7 +2958,7 @@ export default class BoardView {
                 return v_flex()
                   .id(`bd-adhoc-${idx}`)
                   .flex_none()
-                  .rounded(7)
+                  .rounded(8)
                   .bg(s.card)
                   .border_1()
                   .border_color(s.lineSoft)
@@ -2636,7 +3046,7 @@ export default class BoardView {
                               .id(`bd-adhoc-sub-${idx}-${sidx}`)
                               .min_h(26)
                               .pl((Math.max(1, sub.depth) - 1) * 10)
-                              .gap(7)
+                              .gap(8)
                               .items_center()
                               .child(Dot(subColor, 5, sub.status === "idle"))
                               .child(div().truncate().text_size(TEXT.xs).font_medium().text_color(k.fg).child(sub.title))
@@ -2679,7 +3089,7 @@ export default class BoardView {
 
     return v_flex()
       .id(`bd-lane-${lane.id}`)
-      .w(274)
+      .w(248)
       .flex_none()
       .h_full()
       .min_h(0)
@@ -2689,14 +3099,14 @@ export default class BoardView {
       .child(
         h_flex()
           .flex_none()
-          .h(38)
+          .h(36)
           .pl(12)
-          .pr(8)
+          .pr(6)
           .gap(8)
           .items_center()
           .child(Dot(kindColor(lane.kind, k), 6))
-          .child(div().truncate().text_size(TEXT.sm).font_semibold().text_color(k.muted).child(lane.name))
-          .child(div().flex_none().text_size(TEXT.xs).text_color(k.dim).child(String(entries.length)))
+          .child(div().truncate().text_size(TEXT.sm).font_medium().text_color(k.muted).child(lane.name))
+          .child(Mono(String(entries.length), {}, k))
           .child(div().flex_1())
           .when(lane.kind === "queue", (h) =>
             h.child(
@@ -2745,16 +3155,16 @@ export default class BoardView {
               this.renderCard(entry, lane.name, isMulti, liveAgents, liveTerms, k, s, cx),
             ),
           )
-          .when(!entries.length && !isComposing && lane.kind === "queue", (v) =>
+          .when(!entries.length && !isComposing, (v) =>
             v.child(
               div()
                 .flex_none()
                 .px(8)
-                .py(22)
+                .py(20)
                 .text_center()
                 .text_size(TEXT.xs)
                 .text_color(k.dim)
-                .child("No tasks — press + to add one"),
+                .child(lane.kind === "queue" ? "No tasks, press + to add one" : "Empty"),
             ),
           ),
       );
@@ -2845,7 +3255,6 @@ export default class BoardView {
 
   renderCard(entry, laneName, isMulti, liveAgents, liveTerms, k, s, cx) {
     const { ws, card, col, hasOverlap } = entry;
-    const key = cardKey(ws.id, card.id);
     const selected = Boolean(
       !this.colDraft &&
         !this.planningForWsId &&
@@ -2853,294 +3262,167 @@ export default class BoardView {
         this.selectedCard.wsId === ws.id &&
         this.selectedCard.cardId === card.id,
     );
-    const liveAgent = resolveActiveCardAgent(card, liveAgents, liveTerms);
-    const issueBadge = extractIssueBadge(card.external_ref);
-    const isHighPriority = Number(card.priority || 0) > 0;
-    const hold = (typeof card.hold_reason === "string" ? card.hold_reason.trim() : card.hold_reason) || null;
-    const stale = Boolean(card.stale_evidence);
-    const pendingDecs = countPendingDecisions(card);
-    const firstPending = (card.decisions ?? []).find((d) => d.picked === null || d.picked === undefined);
-    const blockingHold = pendingDecs > 0 ? null : hold;
-    const isGateReady = !stale && (pendingDecs > 0 || (col.kind === "gate" && !(liveAgent?.live && liveAgent.working) && !blockingHold));
+    const pres = formatCardPresentation(card);
     const isDone = col.kind === "done";
+    const liveAgent = isDone ? null : this.cardAgent(ws, card, col, liveAgents, liveTerms);
+    const state = this.cardState(card, col, liveAgent, hasOverlap);
+    const showStatePill = Boolean(state) && !(state.kind === "gate" && !isMulti);
+    const pendingDecs = isDone ? 0 : countPendingDecisions(card);
+    const firstPending = (card.decisions ?? []).find((d) => d.picked === null || d.picked === undefined);
+    const isHighPriority = Number(card.priority || 0) > 0;
     const showStage = isMulti && col.name.toLowerCase() !== laneName.toLowerCase();
-
-    const orderedTracks = orderTracks(card.tracks);
-    const repoNames = orderedTracks.length
-      ? orderedTracks.map((t) => t.label || t.repo).filter(Boolean)
-      : (card.scopes ?? []);
-    const showRepos = repoNames.length > 0 && !(isMulti && showStage);
     const shotCount = (card.screenshots ?? []).length;
+    const shownScopes = pres.scopes.slice(0, 2);
+    const machineLabel = liveAgent ? this.agentMachineLabel(ws, liveAgent) : null;
 
-    let stateLine = null;
-    if (!isDone) {
-      if (blockingHold) {
-        stateLine = h_flex()
-          .flex_1()
-          .min_w(0)
-          .gap(7)
-          .items_center()
-          .child(Dot(k.error, 6))
-          .child(div().flex_1().min_w(0).truncate().text_size(TEXT.sm).text_color(k.error).child(`On hold · ${blockingHold}`));
-      } else if (stale) {
-        stateLine = h_flex()
-          .flex_1()
-          .min_w(0)
-          .gap(7)
-          .items_center()
-          .child(Dot(k.working, 6))
-          .child(div().flex_1().min_w(0).truncate().text_size(TEXT.sm).text_color(k.working).child("Checks outdated"));
-      } else if (liveAgent) {
-        const age = liveAgent.since ? ageText(liveAgent.since) : "";
-        const suffix = [liveAgent.tool, age ? (liveAgent.working ? age : `done ${age}`) : null].filter(Boolean).join(" · ");
-        const agentDotColor = liveAgent.blocked ? k.error : liveAgent.working ? k.working : k.dim;
-        stateLine = h_flex()
-          .flex_1()
-          .min_w(0)
-          .gap(7)
-          .items_center()
-          .child(Dot(agentDotColor, 6))
-          .child(
+    let agentRow = null;
+    if (liveAgent) {
+      const dotColor = liveAgent.blocked ? k.error : liveAgent.working ? k.working : k.dim;
+      const wordColor = liveAgent.blocked ? k.error : liveAgent.working ? k.working : k.dim;
+      agentRow = h_flex()
+        .flex_none()
+        .h(20)
+        .gap(6)
+        .items_center()
+        .child(Dot(dotColor, 6))
+        .child(div().flex_none().text_size(TEXT.xs).text_color(wordColor).child(this.agentStatusWord(liveAgent)))
+        .child(div().flex_none().text_size(TEXT.xs).text_color(k.dim).child("·"))
+        .child(
+          div()
+            .id(`bd-card-agent-${ws.id}-${card.id}`)
+            .min_w(0)
+            .truncate()
+            .text_size(TEXT.xs)
+            .text_color(k.muted)
+            .cursor_pointer()
+            .hover((st) => st.text_color(k.fg))
+            .tooltip(liveAgent.softMatched ? `Matched by ${liveAgent.matchedTicket}, click to focus` : `Focus ${liveAgent.address}`)
+            .on_click((_e, cx) => {
+              cx.stop_propagation();
+              this.focusLiveSession(liveAgent);
+            })
+            .child(liveAgent.name),
+        )
+        .when(Boolean(machineLabel), (h) =>
+          h
+            .child(div().flex_none().text_size(TEXT.xs).text_color(k.dim).child("·"))
+            .child(div().flex_none().text_size(TEXT.xs).text_color(k.dim).child(machineLabel)),
+        )
+        .when(liveAgent.subCount > 0, (h) =>
+          h.child(
             div()
-              .id(`bd-card-agent-${ws.id}-${card.id}`)
-              .truncate()
-              .text_size(TEXT.sm)
-              .font_medium()
-              .text_color(k.fg)
-              .cursor_pointer()
-              .tooltip(`Peek terminal ${liveAgent.address}`)
-              .on_click((_e, cx) => {
-                cx.stop_propagation();
-                run("terminal.peek", { terminal: liveAgent.address });
-              })
-              .child(liveAgent.name),
-          )
-          .when(Boolean(suffix), (h) =>
-            h.child(div().flex_1().min_w(0).truncate().text_size(TEXT.sm).text_color(k.muted).child(`· ${suffix}`)),
-          )
-          .when(liveAgent.subCount > 0, (h) =>
-            h.child(
-              div()
-                .flex_none()
-                .text_size(TEXT.xs)
-                .font_medium()
-                .text_color(liveAgent.subBlockedCount > 0 ? k.error : k.dim)
-                .child(`+${liveAgent.subCount} sub`),
+              .flex_none()
+              .text_size(TEXT.xs)
+              .text_color(liveAgent.subBlockedCount > 0 ? k.error : k.dim)
+              .child(`+${liveAgent.subCount} sub`),
+          ),
+        )
+        .child(div().flex_1())
+        .when(Boolean(liveAgent.softMatched && liveAgent.live), (h) =>
+          h.child(
+            Button(
+              `bd-card-link-${ws.id}-${card.id}`,
+              {
+                icon: "link",
+                variant: "ghost",
+                size: "icon-sm",
+                tooltip: `Link ${liveAgent.name} to ${card.id}`,
+                onClick: (_e, cx) => {
+                  cx.stop_propagation();
+                  this.linkSessionToCard(ws, card, { address: liveAgent.address, title: liveAgent.name }, cx);
+                },
+              },
+              k,
             ),
-          );
-      } else {
-        stateLine = h_flex()
-          .flex_1()
-          .min_w(0)
-          .gap(7)
-          .items_center()
-          .child(Dot(k.dim, 6, true))
-          .child(div().text_size(TEXT.sm).text_color(k.dim).child("No agent"));
-      }
-    }
-
-    let attentionTag = null;
-    if (!isDone && !blockingHold && !stale) {
-      if (pendingDecs > 0) attentionTag = Tag("Decision", { tone: "blue" }, k);
-      else if (hasOverlap) attentionTag = Tag("Overlap", { tone: "amber" }, k);
-      else if ((card.attempt_epoch ?? 1) > 1) attentionTag = Tag(`Attempt ${card.attempt_epoch}`, {}, k);
+          ),
+        );
     }
 
     return v_flex()
       .id(`bd-card-${ws.id}-${card.id}`)
       .flex_none()
-      .p(12)
-      .gap(8)
+      .px(12)
+      .py(10)
+      .gap(6)
       .rounded(8)
       .bg(selected ? s.cardSel : s.card)
       .border_1()
       .border_color(selected ? s.focus : s.cardLine)
-      .when(isDone && !selected, (c) => c.opacity(0.55))
+      .when(isDone && !selected, (c) => c.opacity(0.6))
       .cursor_pointer()
-      .hover((st) => st.bg(selected ? s.cardSel : s.cardHover).border_color(selected ? s.focus : s.cardLineHover))
-      .on_click((_e, cx) => {
-        if (selected) {
-          this.selectedCard = null;
-        } else {
-          this.selectedCard = { wsId: ws.id, cardId: card.id };
-          this.colDraft = null;
-          this.colEditWsId = null;
-          this.planningForWsId = null;
-          this.bounceForKey = null;
-          this.runPickerForKey = null;
-          this.linkPickerForKey = null;
-          this.stagePickerOpen = false;
-        }
-        this.openMenu = null;
-        cx.notify();
-      })
-      .child(
-        div()
-          .flex_none()
-          .text_size(TEXT.base)
-          .font_medium()
-          .text_color(k.fg)
-          .whitespace_normal()
-          .child(card.title),
-      )
-      .when(Boolean(stateLine), (c) =>
-        c.child(
-          h_flex()
-            .flex_none()
-            .gap(8)
-            .items_center()
-            .child(stateLine)
-            .when(Boolean(attentionTag), (h) => h.child(attentionTag)),
-        ),
-      )
+      .hover((st) => st.bg(s.cardHover).border_color(selected ? s.focus : s.cardLineHover))
+      .on_click((_e, cx) => this.selectCard(ws, card, cx))
       .child(
         h_flex()
           .flex_none()
+          .h(16)
           .gap(6)
           .items_center()
-          .text_size(TEXT.xs)
-          .text_color(k.dim)
           .when(isMulti, (h) =>
             h
-              .child(SquareMark(workspaceColor(ws), 7))
-              .child(div().flex_none().font_medium().text_color(k.muted).child(ws.name))
-              .child(div().flex_none().child("·")),
+              .child(SquareMark(workspaceColor(ws), 6))
+              .child(div().flex_none().max_w(72).truncate().text_size(TEXT.xs).text_color(k.dim).child(ws.name)),
           )
+          .child(Mono(card.id, { color: k.dim }, k))
+          .when(Boolean(pres.issue), (h) => h.child(Chip(pres.issue, {}, k)))
+          .when(pres.issues.length > 1, (h) => h.child(Mono(`+${pres.issues.length - 1}`, {}, k)))
           .when(isHighPriority, (h) =>
             h.child(
               div()
                 .id(`bd-card-pri-${ws.id}-${card.id}`)
                 .flex_none()
-                .tooltip("High priority / class")
+                .tooltip("High priority")
                 .child(Dot(k.working, 6)),
             ),
           )
-          .child(div().flex_none().child(card.id))
-          .when(Boolean(issueBadge), (h) =>
-            h.child(
-              div()
-                .flex_none()
-                .px(4)
-                .py(1)
-                .rounded(4)
-                .bg(s.field)
-                .text_size(10)
-                .text_color(k.muted)
-                .child(issueBadge),
-            ),
-          )
-          .when(showRepos, (h) =>
-            h
-              .child(div().flex_none().child("·"))
-              .child(div().flex_1().min_w(0).truncate().child(repoNames.join(", "))),
-          )
-          .when(!showRepos, (h) => h.child(div().flex_1()))
+          .child(div().flex_1())
           .when(showStage, (h) => h.child(div().flex_none().text_size(TEXT.xs).text_color(k.dim).child(col.name)))
+          .when(!showStage, (h) =>
+            h
+              .children(shownScopes.map((sc) => Chip(sc.short, { mono: false }, k)))
+              .when(pres.scopes.length > 2, (h2) => h2.child(Mono(`+${pres.scopes.length - 2}`, {}, k))),
+          )
           .when(shotCount > 0, (h) =>
             h.child(
               h_flex()
+                .id(`bd-card-shots-${ws.id}-${card.id}`)
                 .flex_none()
-                .gap(3)
+                .gap(4)
                 .items_center()
-                .child(Icon("eye", { size: 11, color: k.dim }))
-                .child(div().child(String(shotCount))),
+                .tooltip(`${shotCount} ${shotCount === 1 ? "screenshot" : "screenshots"}`)
+                .child(Icon("eye", { size: 12, color: k.dim }))
+                .child(Mono(String(shotCount), {}, k)),
             ),
-          ),
+          )
+          .when(showStatePill, (h) => h.child(Tag(state.label, { tone: state.tone }, k))),
       )
-      .when(isGateReady, (c) =>
+      .child(
+        div()
+          .flex_none()
+          .max_h(36)
+          .overflow_hidden()
+          .text_size(TEXT.base)
+          .line_height("18px")
+          .text_color(isDone ? k.muted : k.fg)
+          .whitespace_normal()
+          .child(pres.cleanTitle),
+      )
+      .when(Boolean(agentRow), (c) => c.child(agentRow))
+      .when(pendingDecs > 0, (c) =>
         c.child(
           h_flex()
             .flex_none()
-            .pt(8)
-            .gap(6)
-            .items_center()
-            .border_t_1()
-            .border_color(s.lineSoft)
-            .when(pendingDecs > 0, (h) =>
-              h.child(
-                Button(
-                  `bd-card-decide-${ws.id}-${card.id}`,
-                  {
-                    label: `Decide · ${firstPending?.options?.length || pendingDecs} options`,
-                    iconRight: "chevron-right",
-                    variant: "secondary",
-                    size: "sm",
-                    onClick: (_e, cx) => {
-                      cx.stop_propagation();
-                      this.selectedCard = { wsId: ws.id, cardId: card.id };
-                      this.colDraft = null;
-                      this.colEditWsId = null;
-                      this.planningForWsId = null;
-                      this.bounceForKey = null;
-                      cx.notify();
-                    },
-                  },
-                  k,
-                ),
-              ),
-            )
-            .when(pendingDecs === 0, (h) =>
-              h
-                .child(
-                  Button(
-                    `bd-card-approve-${ws.id}-${card.id}`,
-                    {
-                      label: col.approve_label || "Approve",
-                      icon: "check",
-                      variant: "secondary",
-                      size: "sm",
-                      onClick: (_e, cx) => {
-                        cx.stop_propagation();
-                        this.approveCard(ws, card, cx);
-                      },
-                    },
-                    k,
-                  ),
-                )
-                .child(
-                  Button(
-                    `bd-card-bounce-${ws.id}-${card.id}`,
-                    {
-                      label: "Send back",
-                      variant: "ghost",
-                      size: "sm",
-                      onClick: (_e, cx) => {
-                        cx.stop_propagation();
-                        this.selectedCard = { wsId: ws.id, cardId: card.id };
-                        this.colDraft = null;
-                        this.colEditWsId = null;
-                        this.planningForWsId = null;
-                        this.bounceForKey = key;
-                        this.bounceNote.focus();
-                        cx.notify();
-                      },
-                    },
-                    k,
-                  ),
-                ),
-            ),
-        ),
-      )
-      .when(stale, (c) =>
-        c.child(
-          h_flex()
-            .flex_none()
-            .pt(8)
-            .gap(6)
-            .items_center()
-            .border_t_1()
-            .border_color(s.lineSoft)
             .child(
               Button(
-                `bd-card-reval-${ws.id}-${card.id}`,
+                `bd-card-decide-${ws.id}-${card.id}`,
                 {
-                  label: "Mark checks current",
-                  icon: "rotate-ccw",
+                  label: `Decide · ${firstPending?.options?.length || pendingDecs} options`,
+                  iconRight: "chevron-right",
                   variant: "secondary",
                   size: "sm",
                   onClick: (_e, cx) => {
                     cx.stop_propagation();
-                    this.revalidateCard(ws.id, card.id, cx);
+                    this.selectCard(ws, card, cx, { toggle: false });
                   },
                 },
                 k,
@@ -3155,7 +3437,7 @@ export default class BoardView {
       .size(14)
       .mt(2)
       .flex_none()
-      .rounded(7)
+      .rounded(8)
       .items_center()
       .justify_center()
       .border_1()
@@ -3184,7 +3466,7 @@ export default class BoardView {
       .when(!first, (h) => h.border_t_1().border_color(s.lineSoft))
       .items_center()
       .gap(8)
-      .child(div().text_size(TEXT.sm).font_semibold().text_color(k.muted).child(title));
+      .child(div().text_size(TEXT.sm).font_medium().text_color(k.muted).child(title));
   }
 
   renderCardInspector(ws, card, liveAgents, liveTerms, unlinkedSessions, k, s, cx) {
@@ -3195,7 +3477,9 @@ export default class BoardView {
     const nextCol = col.approve_to ? cols.find((c) => c.id === col.approve_to) : cols[colIdx + 1] ?? null;
     const backCol = col.bounce_to ? cols.find((c) => c.id === col.bounce_to) : cols.find((c) => c.kind === "active") ?? cols[0] ?? null;
 
-    const liveAgent = resolveActiveCardAgent(card, liveAgents, liveTerms);
+    const liveAgent = this.cardAgent(ws, card, col, liveAgents, liveTerms);
+    const pres = formatCardPresentation(card);
+    const sharedTrunk = ws.isolation === "shared-trunk";
     const hold = (typeof card.hold_reason === "string" ? card.hold_reason.trim() : card.hold_reason) || null;
     const stale = Boolean(card.stale_evidence);
     const hasPendingDecisions = (card.decisions ?? []).some((d) => d.picked === null || d.picked === undefined);
@@ -3206,7 +3490,6 @@ export default class BoardView {
     const hasNeedsBlock = Boolean(blockingHold || stale || gateReady);
     const showPoSummary = hasPoSummary(card);
     const hookLabel = gateHookLabel(col.gate_hook);
-    const issueBadge = extractIssueBadge(card.external_ref);
     const isHighPriority = Number(card.priority || 0) > 0;
     const summaryRows = showPoSummary
       ? [
@@ -3224,13 +3507,8 @@ export default class BoardView {
     const showAllSteps = this.showAllActivity.has(key);
     const visibleSteps = showAllSteps ? steps : steps.slice(0, 3);
 
-    const machineChoices = [
-      { id: "local", label: this.data?.machine?.machine_id || "This Mac" },
-      ...(machines() ?? [])
-        .map((m) => m?.name)
-        .filter((n) => n && n !== this.data?.machine?.machine_id)
-        .map((n) => ({ id: n, label: n })),
-    ];
+    const machineChoices = this.runMachineChoices(ws);
+    const activeRunMachine = this.runMachineFor(ws);
 
     let needsBlock = null;
     if (blockingHold) {
@@ -3239,15 +3517,15 @@ export default class BoardView {
         .p(12)
         .gap(10)
         .rounded(8)
-        .bg(alpha(k.error, 0.06))
+        .bg(alpha(k.error, 0.05))
         .border_1()
-        .border_color(alpha(k.error, 0.28))
+        .border_color(alpha(k.error, 0.2))
         .child(
           h_flex()
             .gap(8)
             .items_center()
             .child(Icon("alert", { size: 13, color: k.error }))
-            .child(div().text_size(TEXT.sm).font_semibold().text_color(k.fg).child("On hold")),
+            .child(div().text_size(TEXT.sm).font_medium().text_color(k.fg).child("On hold")),
         )
         .child(div().text_size(TEXT.sm).text_color(k.muted).whitespace_normal().child(blockingHold))
         .child(
@@ -3272,15 +3550,15 @@ export default class BoardView {
         .p(12)
         .gap(10)
         .rounded(8)
-        .bg(alpha(k.working, 0.06))
+        .bg(alpha(k.working, 0.05))
         .border_1()
-        .border_color(alpha(k.working, 0.28))
+        .border_color(alpha(k.working, 0.2))
         .child(
           h_flex()
             .gap(8)
             .items_center()
             .child(Icon("rotate-ccw", { size: 13, color: k.working }))
-            .child(div().text_size(TEXT.sm).font_semibold().text_color(k.fg).child("Checks outdated")),
+            .child(div().text_size(TEXT.sm).font_medium().text_color(k.fg).child("Checks outdated")),
         )
         .child(
           div()
@@ -3313,7 +3591,7 @@ export default class BoardView {
         .p(12)
         .gap(10)
         .rounded(8)
-        .bg(alpha(k.done, 0.06))
+        .bg(alpha(k.done, 0.05))
         .border_1()
         .border_color(alpha(k.done, 0.25))
         .child(
@@ -3325,7 +3603,7 @@ export default class BoardView {
               div()
                 .flex_1()
                 .text_size(TEXT.sm)
-                .font_semibold()
+                .font_medium()
                 .text_color(k.fg)
                 .child(hasPendingDecisions ? "Needs your decision" : "Ready for your review"),
             )
@@ -3489,26 +3767,51 @@ export default class BoardView {
                   .text_size(TEXT.sm)
                   .text_color(k.dim)
                   .child(
-                    [liveAgent.tool, liveAgent.machine, liveAgent.since ? ageText(liveAgent.since) : null]
+                    [liveAgent.tool, this.agentMachineLabel(ws, liveAgent), liveAgent.since ? ageText(liveAgent.since) : null]
                       .filter(Boolean)
                       .join(" · "),
                   ),
               )
               .when(liveAgent.blocked, (h) => h.child(Tag("Needs you", { tone: "red" }, k)))
+              .when(Boolean(liveAgent.softMatched && liveAgent.live), (h) =>
+                h.child(
+                  Button(
+                    `bd-insp-softlink-${card.id}`,
+                    {
+                      label: "Link",
+                      icon: "link",
+                      variant: "ghost",
+                      size: "sm",
+                      tooltip: `Matched by ${liveAgent.matchedTicket}, link ${liveAgent.name} to ${card.id}`,
+                      onClick: (_e, cx) => this.linkSessionToCard(ws, card, { address: liveAgent.address, title: liveAgent.name }, cx),
+                    },
+                    k,
+                  ),
+                ),
+              )
               .child(
                 Button(
                   `bd-insp-peek-${card.id}`,
                   {
-                    label: "Open",
+                    label: "Focus",
                     icon: "terminal",
                     variant: "ghost",
                     size: "sm",
-                    tooltip: `Peek terminal ${liveAgent.address}`,
-                    onClick: () => run("terminal.peek", { terminal: liveAgent.address }),
+                    tooltip: `Focus ${liveAgent.address}`,
+                    onClick: () => this.focusLiveSession(liveAgent),
                   },
                   k,
                 ),
               ),
+          )
+          .when(Boolean(liveAgent.softMatched), (v) =>
+            v.child(
+              div()
+                .px(8)
+                .text_size(TEXT.xs)
+                .text_color(k.dim)
+                .child(`Matched by ticket ${liveAgent.matchedTicket}, not linked yet`),
+            ),
           )
           .when((liveAgent.subSessions ?? []).length > 0, (v) =>
             v.child(
@@ -3533,9 +3836,9 @@ export default class BoardView {
                       .min_h(28)
                       .pl((Math.max(1, sub.depth) - 1) * 10)
                       .pr(4)
-                      .gap(7)
+                      .gap(8)
                       .items_center()
-                      .rounded(5)
+                      .rounded(4)
                       .hover((st) => st.bg(s.field))
                       .child(Dot(subDot, 5, sub.status === "idle"))
                       .child(div().truncate().text_size(TEXT.xs).font_medium().text_color(k.fg).child(sub.title))
@@ -3588,7 +3891,7 @@ export default class BoardView {
                 Segmented(
                   `bd-run-mach-${card.id}`,
                   machineChoices,
-                  this.runMachine,
+                  activeRunMachine,
                   (id, cx) => {
                     this.runMachine = id;
                     cx.notify();
@@ -3603,9 +3906,9 @@ export default class BoardView {
                 .text_color(k.dim)
                 .whitespace_normal()
                 .child(
-                  ws.isolation === "shared-trunk"
-                    ? "Starts a Herdr agent terminal in shared trunk with this brief."
-                    : "Starts a Herdr agent terminal in a fresh worktree with this brief.",
+                  `Starts a Herdr agent terminal on ${machineChoices.find((m) => m.id === activeRunMachine)?.label || "This Mac"}, ${
+                    sharedTrunk ? "in shared trunk" : "in a fresh worktree"
+                  }, with this brief`,
                 ),
             )
             .child(
@@ -3692,12 +3995,15 @@ export default class BoardView {
                     ),
                 ),
               )
-          : h_flex()
+          : v_flex()
+              .flex_none()
+              .gap(6)
+              .child(
+                h_flex()
               .min_h(32)
               .gap(6)
               .items_center()
-              .child(Dot(k.dim, 6, true))
-              .child(div().flex_1().text_size(TEXT.sm).text_color(k.dim).child("No agent on this task yet"))
+              .child(div().flex_1().text_size(TEXT.sm).text_color(k.dim).child("Not started"))
               .when((unlinkedSessions ?? []).length > 0, (h) =>
                 h.child(
                   Button(
@@ -3734,11 +4040,32 @@ export default class BoardView {
                   },
                   k,
                 ),
+              ),
+              )
+              .when(checkoutMachines(ws).length > 1, (v) =>
+                v.child(
+                  h_flex()
+                    .gap(8)
+                    .items_center()
+                    .child(div().flex_none().text_size(TEXT.xs).text_color(k.dim).child("Run on"))
+                    .child(
+                      Segmented(
+                        `bd-run-on-${card.id}`,
+                        machineChoices,
+                        activeRunMachine,
+                        (id, cx) => {
+                          this.runMachine = id;
+                          cx.notify();
+                        },
+                        k,
+                      ),
+                    ),
+                ),
               );
 
     return v_flex()
       .id("bd-inspector")
-      .w(400)
+      .w(348)
       .flex_none()
       .h_full()
       .min_h(0)
@@ -3755,7 +4082,7 @@ export default class BoardView {
           .gap(8)
           .child(
             h_flex()
-              .gap(7)
+              .gap(8)
               .items_center()
               .child(SquareMark(workspaceColor(ws), 8))
               .child(
@@ -3769,17 +4096,17 @@ export default class BoardView {
                   .on_click((_e, cx) => this.applyContext({ kind: "ws", wsId: ws.id }, cx))
                   .child(`${ws.group || "Personal"} · ${ws.name}`),
               )
-              .child(div().text_size(TEXT.xs).text_color(k.dim).child(`· ${card.id}`))
+              .child(Mono(card.id, { color: k.muted }, k))
               .when(isHighPriority, (h) =>
                 h.child(
                   div()
                     .id(`bd-insp-pri-${ws.id}-${card.id}`)
                     .flex_none()
-                    .tooltip("High priority / class")
+                    .tooltip("High priority")
                     .child(Dot(k.working, 6)),
                 ),
               )
-              .when(Boolean(issueBadge), (h) => h.child(Tag(issueBadge, {}, k)))
+              .children(pres.issues.slice(0, 3).map((ref) => Chip(ref, {}, k)))
               .child(
                 h_flex()
                   .id(`bd-insp-stage-${card.id}`)
@@ -3826,9 +4153,9 @@ export default class BoardView {
                       .id(`bd-move-${card.id}-${c.id}`)
                       .h(22)
                       .px(8)
-                      .gap(5)
+                      .gap(4)
                       .items_center()
-                      .rounded(5)
+                      .rounded(4)
                       .cursor_pointer()
                       .bg(active ? k.raised : s.field)
                       .text_size(TEXT.xs)
@@ -3848,7 +4175,22 @@ export default class BoardView {
                 ),
             ),
           )
-          .child(div().text_size(TEXT.lg).font_semibold().text_color(k.fg).whitespace_normal().child(card.title)),
+          .child(div().text_size(TEXT.lg).font_medium().line_height("22px").text_color(k.fg).whitespace_normal().child(pres.cleanTitle))
+          .when(pres.scopes.length > 0 || (ws.checkouts ?? []).length > 1, (hdr) =>
+            hdr.child(
+              h_flex()
+                .gap(6)
+                .items_center()
+                .flex_wrap()
+                .children(pres.scopes.map((sc) => Chip(sc.short, { mono: false }, k)))
+                .when((ws.checkouts ?? []).length > 1, (h) =>
+                  h
+                    .child(div().flex_1())
+                    .child(Icon("server", { size: 12, color: k.dim }))
+                    .child(div().text_size(TEXT.xs).text_color(k.dim).child(formatCheckoutSummary(ws))),
+                ),
+            ),
+          ),
       )
       .child(
         v_flex()
@@ -3926,7 +4268,7 @@ export default class BoardView {
           )
           .when(orderedTracks.length > 0 || (card.scopes ?? []).length > 0, (b) =>
             b
-              .child(this.renderInspectorSectionHeader("Repos", false, k, s))
+              .child(this.renderInspectorSectionHeader("Scope", false, k, s))
               .children(
                 orderedTracks.length > 0
                   ? orderedTracks.map((t, idx) => {
@@ -3949,7 +4291,14 @@ export default class BoardView {
                             .truncate()
                             .text_size(TEXT.sm)
                             .text_color(k.dim)
-                            .child(t.branch || (deps.length ? `after ${deps.join(", ")}` : "no branch")),
+                            .child(
+                              t.branch ||
+                                (deps.length
+                                  ? `after ${deps.join(", ")}`
+                                  : sharedTrunk
+                                    ? `${this.trunkFor(ws, t.repo || t.label)} · shared trunk`
+                                    : "Branch on first run"),
+                            ),
                         )
                         .when(Boolean(t.pr), (h) => h.child(div().flex_none().text_size(TEXT.xs).text_color(k.done).child(String(t.pr))))
                         .when(Boolean(t.terminal), (h) =>
@@ -3979,8 +4328,15 @@ export default class BoardView {
                         .rounded(6)
                         .child(Icon("git-branch", { size: 12, color: k.dim }))
                         .child(div().text_size(TEXT.sm).font_medium().text_color(k.fg).child(sc))
-                        .child(div().flex_1().text_size(TEXT.xs).text_color(k.dim).child("no branch"))
-                        .child(Dot(k.dim, 6, true)),
+                        .child(
+                          div()
+                            .flex_1()
+                            .min_w(0)
+                            .truncate()
+                            .text_size(TEXT.sm)
+                            .text_color(k.dim)
+                            .child(sharedTrunk ? `${this.trunkFor(ws, sc)} · shared trunk` : "Branch on first run"),
+                        ),
                     ),
               ),
           )
@@ -4034,7 +4390,7 @@ export default class BoardView {
                         h_flex()
                           .flex_none()
                           .px(10)
-                          .py(7)
+                          .py(8)
                           .gap(8)
                           .items_center()
                           .child(
@@ -4109,7 +4465,7 @@ export default class BoardView {
           )
           .when(steps.length > 0, (b) =>
             b
-              .child(this.renderInspectorSectionHeader("Activity", false, k, s))
+              .child(this.renderInspectorSectionHeader("Steps", false, k, s))
               .children(
                 visibleSteps.map((st, idx) => {
                   const stepKey = `${key}:${idx}`;
@@ -4214,7 +4570,7 @@ export default class BoardView {
             .h(24)
             .px(8)
             .items_center()
-            .rounded(5)
+            .rounded(4)
             .cursor_pointer()
             .bg(!selectedId ? k.raised : s.field)
             .text_size(TEXT.xs)
@@ -4229,9 +4585,9 @@ export default class BoardView {
               .id(`${prefix}-${c.id}`)
               .h(24)
               .px(8)
-              .gap(5)
+              .gap(4)
               .items_center()
-              .rounded(5)
+              .rounded(4)
               .cursor_pointer()
               .bg(on ? k.raised : s.field)
               .text_size(TEXT.xs)
@@ -4310,7 +4666,7 @@ export default class BoardView {
                 ),
               ),
           )
-          .child(div().text_size(TEXT.lg).font_semibold().text_color(k.fg).child(draft.name || draft.id)),
+          .child(div().text_size(TEXT.lg).font_medium().text_color(k.fg).child(draft.name || draft.id)),
       )
       .child(
         v_flex()
@@ -4398,7 +4754,7 @@ export default class BoardView {
                             .h(24)
                             .px(8)
                             .items_center()
-                            .rounded(5)
+                            .rounded(4)
                             .cursor_pointer()
                             .bg(on ? k.raised : s.field)
                             .text_size(TEXT.xs)
@@ -4543,7 +4899,7 @@ export default class BoardView {
                 ),
               ),
           )
-          .child(div().text_size(TEXT.lg).font_semibold().text_color(k.fg).child(`Plan & Split · ${ws.name}`)),
+          .child(div().text_size(TEXT.lg).font_medium().text_color(k.fg).child(`Plan & Split · ${ws.name}`)),
       )
       .child(
         v_flex()
@@ -4568,7 +4924,7 @@ export default class BoardView {
             v_flex()
               .flex_none()
               .p(8)
-              .rounded(7)
+              .rounded(8)
               .bg(s.field)
               .border_1()
               .border_color(s.cardLine)
@@ -4614,7 +4970,7 @@ export default class BoardView {
               .border_color(s.lineSoft)
               .gap(6)
               .items_center()
-              .child(div().text_size(TEXT.xs).font_semibold().text_color(k.muted).child("Preview"))
+              .child(div().text_size(TEXT.xs).font_medium().text_color(k.muted).child("Preview"))
               .child(div().text_size(TEXT.xs).text_color(k.dim).child(String(items.length)))
               .when(items.length >= 25, (h) => h.child(div().text_size(TEXT.xs).text_color(k.working).child("· max 25"))),
           )
@@ -4625,7 +4981,7 @@ export default class BoardView {
                 .py(12)
                 .text_size(TEXT.xs)
                 .text_color(k.dim)
-                .child("Type or paste task lines above to preview cards before creating."),
+                .child("Type or paste task lines above to preview cards"),
             ),
           )
           .when(items.length > 0, (v) =>
@@ -4646,7 +5002,7 @@ export default class BoardView {
                       .py(8)
                       .gap(8)
                       .items_start()
-                      .rounded(7)
+                      .rounded(8)
                       .bg(s.card)
                       .border_1()
                       .border_color(s.lineSoft)
@@ -4715,7 +5071,7 @@ export default class BoardView {
         ),
       )
       .child(div().text_size(TEXT.sm).text_color(k.dim).child("/"))
-      .child(div().text_size(TEXT.base).font_semibold().text_color(k.fg).child("Needs you"))
+      .child(div().text_size(TEXT.base).font_medium().text_color(k.fg).child("Needs you"))
       .child(div().text_size(TEXT.xs).text_color(k.dim).child(String(needsQueue.counts.total)))
       .child(div().flex_1())
       .child(
@@ -4911,8 +5267,8 @@ export default class BoardView {
                 .gap(8)
                 .items_center()
                 .child(Icon("circle-check", { size: 22, color: k.success }))
-                .child(div().text_size(TEXT.lg).font_semibold().text_color(k.fg).child("All clear"))
-                .child(div().text_size(TEXT.sm).text_color(k.dim).child("Nothing is waiting on you in this view.")),
+                .child(div().text_size(TEXT.lg).font_medium().text_color(k.fg).child("All clear"))
+                .child(div().text_size(TEXT.sm).text_color(k.dim).child("Nothing is waiting on you in this view")),
             ),
           )
           .children(
@@ -4925,7 +5281,7 @@ export default class BoardView {
                 .gap(8)
                 .items_center()
                 .child(Dot(sec.dot, 6))
-                .child(div().text_size(TEXT.sm).font_semibold().text_color(k.muted).child(sec.title))
+                .child(div().text_size(TEXT.sm).font_medium().text_color(k.muted).child(sec.title))
                 .child(div().text_size(TEXT.xs).text_color(k.dim).child(String(sec.rows.length))),
               ...sec.rows,
             ]),

@@ -16,7 +16,7 @@ import {
   ageText,
   alpha,
 } from "./theme.js";
-import { BUILTIN_SOUNDS, workspaceColor } from "./store.js";
+import { BUILTIN_SOUNDS, workspaceColor, formatCheckoutSummary } from "./store.js";
 import {
   getBell,
   saveBell,
@@ -163,7 +163,7 @@ export default class BellPopover {
           .items_center()
           .border_b_1()
           .border_color(s.line)
-          .child(div().text_size(TEXT.sm).font_semibold().text_color(k.fg).child("Notifications"))
+          .child(div().text_size(TEXT.sm).font_medium().text_color(k.fg).child("Notifications"))
           .child(Tag(focusLabel, { tone: focusTone }, k))
           .child(div().flex_1())
           .child(
@@ -242,7 +242,7 @@ export default class BellPopover {
             h_flex()
               .flex_none()
               .px(12)
-              .py(7)
+              .py(8)
               .gap(8)
               .items_center()
               .border_b_1()
@@ -308,7 +308,7 @@ export default class BellPopover {
               .w_full()
               .min_h(0)
               .p(8)
-              .gap(5)
+              .gap(4)
               .overflow_y_scrollbar()
               .when(!inFocus.length, (v) =>
                 v.child(
@@ -322,7 +322,7 @@ export default class BellPopover {
                       div()
                         .text_size(TEXT.sm)
                         .text_color(k.muted)
-                        .child(`Nothing waiting in ${focusLabel}.`),
+                        .child(`Nothing waiting in ${focusLabel}`),
                     ),
                 ),
               )
@@ -337,7 +337,7 @@ export default class BellPopover {
                       .py(8)
                       .gap(8)
                       .items_center()
-                      .rounded(7)
+                      .rounded(8)
                       .bg(s.lane)
                       .border_1()
                       .border_color(s.lineSoft)
@@ -397,8 +397,8 @@ export default class BellPopover {
 
     const metaParts = [
       item.group || ws?.group || null,
-      item.spaceName || "Local",
-      item.machine || null,
+      ws?.name || item.spaceName || "Local",
+      item.machine || ((ws?.checkouts ?? []).length > 1 ? "This Mac" : null),
       item.detail || null,
       ageText(item.at) || null,
     ].filter(Boolean);
@@ -407,9 +407,9 @@ export default class BellPopover {
       .id(`bell-item-${mutedOutOfFocus ? "m-" : ""}${item.key}`)
       .flex_none()
       .px(10)
-      .py(9)
+      .py(8)
       .gap(6)
-      .rounded(7)
+      .rounded(8)
       .bg(s.card)
       .border_1()
       .border_color(s.lineSoft)
@@ -417,7 +417,7 @@ export default class BellPopover {
       .hover((st) => st.bg(s.cardHover).border_color(k.border))
       .child(
         h_flex()
-          .gap(9)
+          .gap(8)
           .items_start()
           .child(
             div()
@@ -446,7 +446,7 @@ export default class BellPopover {
               )
               .child(
                 h_flex()
-                  .gap(5)
+                  .gap(4)
                   .items_center()
                   .child(div().flex_1().min_w(0).truncate().text_size(TEXT.xs).text_color(k.dim).child(metaParts.join(" · ")))
                   .when(Boolean(mutedSpace), (h) => h.child(Icon("volume-x", { size: 11, color: k.dim }))),
@@ -569,7 +569,7 @@ export default class BellPopover {
         v_flex()
           .flex_none()
           .gap(8)
-          .child(div().text_size(TEXT.sm).font_semibold().text_color(k.muted).child("Notification levels"))
+          .child(div().text_size(TEXT.sm).font_medium().text_color(k.muted).child("Notification levels"))
           .children(
             CATEGORIES.map((cat) =>
               h_flex()
@@ -600,7 +600,7 @@ export default class BellPopover {
           .child(
             h_flex()
               .items_center()
-              .child(div().flex_1().text_size(TEXT.sm).font_semibold().text_color(k.muted).child("Sound & volume"))
+              .child(div().flex_1().text_size(TEXT.sm).font_medium().text_color(k.muted).child("Sound & volume"))
               .child(
                 Button(
                   "sound-test",
@@ -685,8 +685,8 @@ export default class BellPopover {
         v_flex()
           .flex_none()
           .gap(4)
-          .child(div().text_size(TEXT.sm).font_semibold().text_color(k.muted).child("Mute by space"))
-          .child(div().pb(4).text_size(TEXT.xs).text_color(k.dim).child("Silences popups & sound while keeping the unread dot."))
+          .child(div().text_size(TEXT.sm).font_medium().text_color(k.muted).child("Mute by space"))
+          .child(div().pb(4).text_size(TEXT.xs).text_color(k.dim).child("Silences popups and sound, keeps the unread dot"))
           .children(
             spList.map((sp) => {
               const muted = st.mutedSpaces.includes(sp.id);
@@ -728,7 +728,10 @@ export default class BellPopover {
                   cx.notify();
                 })
                 .child(Icon(muted ? "volume-x" : "volume-2", { size: 13, color: muted ? k.error : k.muted }))
-                .child(div().flex_1().truncate().text_size(TEXT.sm).child(`${ws.name} (Board)`))
+                .child(div().flex_1().truncate().text_size(TEXT.sm).child(ws.name))
+                .when((ws.checkouts ?? []).length > 1 || Boolean(ws.remote_machine), (h) =>
+                  h.child(div().flex_none().text_size(TEXT.xs).text_color(k.dim).child(formatCheckoutSummary(ws))),
+                )
                 .child(div().text_size(TEXT.xs).text_color(muted ? k.error : k.dim).child(muted ? "Muted" : "Active"));
             }),
           ),
@@ -738,7 +741,7 @@ export default class BellPopover {
         v_flex()
           .flex_none()
           .gap(4)
-          .child(div().text_size(TEXT.sm).font_semibold().text_color(k.muted).child("Machines"))
+          .child(div().text_size(TEXT.sm).font_medium().text_color(k.muted).child("Machines"))
           .children(
             [...machineSet].map((m) => {
               const muted = st.mutedMachines.includes(m);

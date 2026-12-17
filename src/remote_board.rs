@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::{BoardStore, RemoteSnapshot};
 use crate::machine::{self, WorkspaceEntry};
 
-fn validate_remote_id(raw: &str, label: &str) -> Result<String, String> {
+pub(crate) fn validate_remote_id(raw: &str, label: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
         || trimmed.starts_with('-')
@@ -36,10 +36,29 @@ fn validate_remote_root(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-/// Fetches a single workspace context snapshot from a remote machine via `hc exec --on <machine>`.
+/// Checks whether a failed `flightdeck board export` error indicates an older remote CLI
+/// that does not implement the `export` subcommand yet.
+pub(crate) fn is_unknown_export_command_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("lightweight herdr app companion")
+        || lower.contains("flightdeck board context")
+        || lower.contains("unknown command")
+        || lower.contains("unknown subcommand")
+        || lower.contains("unrecognized")
+}
+
+/// Fetches a single workspace snapshot from a remote machine via `hc exec --on <machine>`,
+/// preferring full `flightdeck board export` and falling back to `flightdeck board context`
+/// only when the remote CLI reports an unknown command.
 pub fn fetch_remote_context(machine: &str, remote_ws_id: &str) -> Result<Value, String> {
     let valid_ws = validate_remote_id(remote_ws_id, "remote_ws_id")?;
-    proxy_remote_board_cli(machine, &["context".into(), valid_ws])
+    match proxy_remote_board_cli(machine, &["export".into(), valid_ws.clone()]) {
+        Ok(val) => Ok(val),
+        Err(err) if is_unknown_export_command_error(&err) => {
+            proxy_remote_board_cli(machine, &["context".into(), valid_ws])
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Proxies a `flightdeck board <args...>` command to a remote machine using argv-only `hc exec`
@@ -107,6 +126,70 @@ fn normalize_remote_card(raw: &Value) -> Value {
             obj.insert(key.into(), json!([]));
         }
     }
+
+    let brief_empty = obj
+        .get("brief")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if brief_empty && let Some(body) = obj.get("body").and_then(Value::as_str) {
+        let lines: Vec<Value> = body
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| json!(l))
+            .collect();
+        if !lines.is_empty() {
+            obj.insert("brief".into(), Value::Array(lines));
+        }
+    }
+    if !obj.get("body").is_some_and(Value::is_string)
+        && let Some(arr) = obj.get("brief").and_then(Value::as_array)
+    {
+        let joined: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+        if !joined.is_empty() {
+            obj.insert("body".into(), json!(joined.join("\n")));
+        }
+    }
+    if !obj
+        .get("brief_first")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+        && let Some(first) = obj
+            .get("brief")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+    {
+        obj.insert("brief_first".into(), json!(first));
+    }
+
+    if !obj.get("pending_decisions").is_some_and(Value::is_u64)
+        && let Some(decs) = obj.get("decisions").and_then(Value::as_array)
+    {
+        let pending = decs
+            .iter()
+            .filter(|d| d.get("picked").is_none_or(Value::is_null))
+            .count();
+        obj.insert("pending_decisions".into(), json!(pending));
+    }
+    if (!obj.get("checks_ok").is_some_and(Value::is_u64)
+        || !obj.get("checks_total").is_some_and(Value::is_u64))
+        && let Some(ev) = obj.get("evidence").and_then(Value::as_array)
+    {
+        let total = ev.len();
+        let ok_count = ev
+            .iter()
+            .filter(|e| e.get("ok").and_then(Value::as_bool).unwrap_or(false))
+            .count();
+        obj.insert("checks_ok".into(), json!(ok_count));
+        obj.insert("checks_total".into(), json!(total));
+    }
+    if !obj.get("steps_count").is_some_and(Value::is_u64)
+        && let Some(steps) = obj.get("steps").and_then(Value::as_array)
+    {
+        obj.insert("steps_count".into(), json!(steps.len()));
+    }
+
     if !obj.contains_key("attempt_epoch") {
         obj.insert("attempt_epoch".into(), json!(1));
     }
@@ -119,6 +202,30 @@ fn normalize_remote_card(raw: &Value) -> Value {
     Value::Object(obj)
 }
 
+pub(crate) fn extract_remote_project_key(
+    entry: &WorkspaceEntry,
+    snap: Option<&RemoteSnapshot>,
+) -> Option<String> {
+    let from_snap = snap
+        .and_then(|s| s.context.as_ref())
+        .and_then(|ctx| {
+            ctx.get("project_key")
+                .and_then(Value::as_str)
+                .or_else(|| ctx["manifest"].get("project_key").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| machine::normalize_git_remote_key(s).unwrap_or_else(|| s.to_ascii_lowercase()));
+    from_snap.or_else(|| {
+        entry
+            .project_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| machine::normalize_git_remote_key(s).unwrap_or_else(|| s.to_ascii_lowercase()))
+    })
+}
+
 pub(crate) fn workspace_view_from_snapshot(
     entry: &WorkspaceEntry,
     snap: Option<&RemoteSnapshot>,
@@ -126,6 +233,7 @@ pub(crate) fn workspace_view_from_snapshot(
     let machine_name = entry.machine.as_deref().unwrap_or("");
     let offline = snap.is_none_or(|s| s.offline || s.context.is_none());
     let ctx = snap.and_then(|s| s.context.as_ref());
+    let project_key = extract_remote_project_key(entry, snap);
 
     let Some(ctx) = ctx else {
         let fallback_name = entry.remote_ws_id.as_deref().unwrap_or(&entry.id);
@@ -133,6 +241,7 @@ pub(crate) fn workspace_view_from_snapshot(
             "id": entry.id,
             "name": fallback_name,
             "group": "Remote",
+            "project_key": project_key,
             "root": entry.root,
             "profile": Value::Null,
             "isolation": "worktree-pr",
@@ -176,6 +285,13 @@ pub(crate) fn workspace_view_from_snapshot(
         .map(|arr| arr.iter().map(normalize_remote_card).collect())
         .unwrap_or_default();
     let overlaps = ctx["overlaps"].as_array().cloned().unwrap_or_default();
+    let repos = ctx
+        .get("repos")
+        .and_then(Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .or_else(|| manifest["repos"].as_array())
+        .cloned()
+        .unwrap_or_default();
 
     let col_map: HashMap<&str, &Value> = columns
         .iter()
@@ -256,13 +372,14 @@ pub(crate) fn workspace_view_from_snapshot(
         "id": entry.id,
         "name": name,
         "group": group,
+        "project_key": project_key,
         "root": entry.root,
         "profile": Value::Null,
         "isolation": manifest["isolation"].as_str().unwrap_or("worktree-pr"),
         "tracker": manifest["tracker"].as_str().unwrap_or("local"),
         "mode_label": manifest["mode_label"].as_str().unwrap_or(""),
         "scopes": manifest["scopes"].as_array().cloned().unwrap_or_default(),
-        "repos": manifest["repos"].as_array().cloned().unwrap_or_default(),
+        "repos": repos,
         "max_attempts": manifest["max_attempts"].as_u64().unwrap_or(3),
         "state_repo": manifest["state_repo"],
         "autopilot": manifest["autopilot"].as_bool().unwrap_or(false),
@@ -315,6 +432,7 @@ impl BoardStore {
             root: valid_root,
             machine: Some(valid_machine),
             remote_ws_id: Some(valid_remote_ws),
+            project_key: None,
         };
 
         {
@@ -570,5 +688,73 @@ mod tests {
         assert!(!store.refresh_remote_workspaces());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remote_export_fidelity_and_unknown_command_detection() {
+        assert!(is_unknown_export_command_error(
+            "remote machine \"box\" offline or command failed: flightdeck: lightweight Herdr App companion"
+        ));
+        assert!(is_unknown_export_command_error("unknown subcommand export"));
+        assert!(!is_unknown_export_command_error(
+            "remote machine \"box\" offline or unreachable (connection refused)"
+        ));
+
+        let entry = WorkspaceEntry {
+            id: "shopms".into(),
+            root: "/Users/n/shopms".into(),
+            machine: Some("nhons-macbook-pro".into()),
+            remote_ws_id: Some("shopms".into()),
+            project_key: None,
+        };
+        let snap = RemoteSnapshot {
+            context: Some(json!({
+                "project_key": "github.com/thanhnhoncntt/shopms",
+                "manifest": {
+                    "id": "shopms",
+                    "name": "ShopMS",
+                    "group": "Personal",
+                    "project_key": "github.com/thanhnhoncntt/shopms"
+                },
+                "columns": [
+                    {"id": "gate", "name": "Gate", "kind": "gate", "approve_label": "Ship"}
+                ],
+                "cards": [
+                    {
+                        "id": "FD-9",
+                        "title": "Preserve rich remote card",
+                        "col": "gate",
+                        "body": "First line\nSecond line",
+                        "steps": [{"name": "Verify", "status": "ok", "summary": "All green", "dur": "3m", "log": "ok"}],
+                        "evidence": [{"text": "pytest 10/10", "ok": true}],
+                        "decisions": [{"id": "D1", "title": "Mode", "options": [{"title": "A", "desc": ""}], "picked": null}],
+                        "tracks": [{"label": "api", "status": "review", "repo": "api", "branch": "fd/9", "worktree": "", "pr": "#99"}],
+                        "screenshots": [{"label": "UI", "path": ".flightdeck/e/ui.png", "caption": "Done"}]
+                    }
+                ],
+                "overlaps": []
+            })),
+            offline: false,
+        };
+
+        let (ws, gates, needs) = workspace_view_from_snapshot(&entry, Some(&snap));
+        assert_eq!(ws["project_key"], "github.com/thanhnhoncntt/shopms");
+        let card = &ws["cards"][0];
+        assert_eq!(card["body"], "First line\nSecond line");
+        assert_eq!(card["brief"][0], "First line");
+        assert_eq!(card["brief"][1], "Second line");
+        assert_eq!(card["brief_first"], "First line");
+        assert_eq!(card["steps"][0]["summary"], "All green");
+        assert_eq!(card["evidence"][0]["text"], "pytest 10/10");
+        assert_eq!(card["decisions"][0]["title"], "Mode");
+        assert_eq!(card["tracks"][0]["pr"], "#99");
+        assert_eq!(card["screenshots"][0]["label"], "UI");
+        assert_eq!(card["checks_ok"], 1);
+        assert_eq!(card["checks_total"], 1);
+        assert_eq!(card["pending_decisions"], 1);
+        assert_eq!(gates.len(), 1);
+        assert_eq!(gates[0]["brief_first"], "First line");
+        assert_eq!(needs.len(), 1);
+        assert_eq!(needs[0]["needs_kind"], "decide");
     }
 }

@@ -374,8 +374,36 @@ export function resolveCardSubSessions(rootAddr, agentsList = [], terminalsList 
   return out;
 }
 
-export function resolveActiveCardAgent(card, agentsList = [], terminalsList = []) {
+function softTicketHit(text, tokens) {
+  const t = String(text ?? "").toLowerCase();
+  if (!t) return null;
+  for (const tok of tokens) {
+    const p = tok.prefix.toLowerCase();
+    if (new RegExp(`(^|[^a-z0-9])${p}[-_ ]?0*${tok.num}(?![0-9])`).test(t)) return tok.key;
+    if (tok.num.length >= 3 && new RegExp(`(^|[a-z_ -])0*${tok.num}(?![0-9])`).test(t)) return tok.key;
+  }
+  return null;
+}
+
+function agentInWorkspace(agent, term, ws, spaceById) {
+  if (!ws || !spaceById.size) return true;
+  const sp = spaceById.get(agent?.space ?? term?.space);
+  if (!sp) {
+    const name = String(agent?.space_name ?? "").trim().toLowerCase();
+    if (!name) return false;
+    return name === String(ws.id ?? "").toLowerCase() || name === String(ws.name ?? "").toLowerCase();
+  }
+  if (workspaceMatchesSpace(ws, sp)) return true;
+  const folder = String(sp.folder ?? "").replace(/\/+$/, "");
+  return Boolean(
+    folder &&
+      (ws.checkouts ?? []).some((c) => String(c?.root ?? "").replace(/\/+$/, "") === folder),
+  );
+}
+
+export function resolveActiveCardAgent(card, agentsList = [], terminalsList = [], opts = {}) {
   if (!card) return null;
+  const { ws = null, spaces: spacesList = [], soft = true, exclude = null } = opts ?? {};
   const liveAgents = (agentsList ?? []).filter((a) => a?.address);
   const liveTerms = (terminalsList ?? []).filter((t) => t?.address && t.state !== "exited");
   const agentByAddr = new Map(liveAgents.map((a) => [a.address, a]));
@@ -453,6 +481,30 @@ export function resolveActiveCardAgent(card, agentsList = [], terminalsList = []
   const byIdTerm = liveTerms.find((x) => matchesCardIdInText(x.name, card.id));
   if (byIdTerm) return fromLive(agentByAddr.get(byIdTerm.address), byIdTerm);
 
+  const tickets = soft ? extractTicketTokens(card.title) : [];
+  if (tickets.length) {
+    const spaceById = new Map((spacesList ?? []).filter((s) => s?.id).map((s) => [s.id, s]));
+    const skip = (addr) => Boolean(exclude && exclude.has(addr));
+    for (const a of liveAgents) {
+      if (skip(a.address)) continue;
+      const term = termByAddr.get(a.address);
+      if (term?.parent) continue;
+      if (!agentInWorkspace(a, term, ws, spaceById)) continue;
+      const hit =
+        softTicketHit(a.tab_name, tickets) ||
+        softTicketHit(a.pane_name, tickets) ||
+        softTicketHit(a.name, tickets) ||
+        softTicketHit(a.title, tickets);
+      if (hit) return { ...fromLive(a, term), softMatched: true, matchedTicket: hit };
+    }
+    for (const t of liveTerms) {
+      if (skip(t.address) || t.parent || agentByAddr.has(t.address)) continue;
+      if (!agentInWorkspace(null, t, ws, spaceById)) continue;
+      const hit = softTicketHit(t.name, tickets) || softTicketHit(t.title, tickets);
+      if (hit) return { ...fromLive(null, t), softMatched: true, matchedTicket: hit };
+    }
+  }
+
   const fallbackTrack = tracks.find((t) => t?.terminal);
   if (fallbackTrack) {
     const st = String(fallbackTrack.status || "").toLowerCase();
@@ -511,13 +563,26 @@ export function findUnlinkedLiveSessions(
   const norm = normalizeContext(ctx);
   const linkedAddrs = new Set();
 
+  const explicitAddrs = new Set();
   for (const ws of allWs) {
     for (const card of ws.cards ?? []) {
       for (const tr of card.tracks ?? []) {
-        if (tr?.terminal) linkedAddrs.add(tr.terminal);
+        if (tr?.terminal) explicitAddrs.add(tr.terminal);
       }
-      if (card.agent?.terminal) linkedAddrs.add(card.agent.terminal);
-      const active = resolveActiveCardAgent(card, agentsList, terminalsList);
+      if (card.agent?.terminal) explicitAddrs.add(card.agent.terminal);
+    }
+  }
+  for (const addr of explicitAddrs) linkedAddrs.add(addr);
+
+  for (const ws of allWs) {
+    const colKind = new Map((ws.columns ?? []).map((c) => [c.id, c.kind]));
+    for (const card of ws.cards ?? []) {
+      const active = resolveActiveCardAgent(card, agentsList, terminalsList, {
+        ws,
+        spaces: spacesList,
+        soft: colKind.get(card.col) !== "done",
+        exclude: explicitAddrs,
+      });
       if (active?.address) {
         linkedAddrs.add(active.address);
         for (const sub of active.subSessions ?? []) linkedAddrs.add(sub.address);
@@ -674,7 +739,7 @@ export function buildNeedsQueue(boardData, ctx = { kind: "all" }, agentsList = [
         const staleEvidence = Boolean(card.stale_evidence);
         const pendingDecisions = countPendingDecisions(card);
         const liveAgent =
-          (agentsList?.length || terminalsList?.length) ? resolveActiveCardAgent(card, agentsList, terminalsList) : null;
+          (agentsList?.length || terminalsList?.length) ? resolveActiveCardAgent(card, agentsList, terminalsList, { ws }) : null;
         const activeWorking = Boolean(liveAgent?.live && liveAgent.working);
         const isGateReady = col?.kind === "gate" && !activeWorking;
         if (holdReason || staleEvidence || pendingDecisions > 0 || isGateReady) {
@@ -880,6 +945,116 @@ export function extractIssueBadge(externalRef) {
     return tail || null;
   }
   return raw;
+}
+
+const SCOPE_ALIASES = { database: "db" };
+
+export function compactScope(scope) {
+  const raw = String(scope ?? "").trim().replace(/\/+$/, "");
+  if (!raw) return "";
+  let s = raw.replace(/^(?:apps|packages|libs|services|modules)\//i, "");
+  s = s.replace(/-shadcn$/i, "");
+  if (s.includes("/")) s = s.slice(s.lastIndexOf("/") + 1);
+  return SCOPE_ALIASES[s.toLowerCase()] ?? s;
+}
+
+export function extractTicketTokens(text) {
+  const src = String(text ?? "");
+  const out = [];
+  const seen = new Set();
+  const push = (prefix, num) => {
+    const key = `${prefix.toUpperCase()}-${Number(num)}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ key, prefix: prefix.toUpperCase(), num: String(Number(num)) });
+  };
+  const re = /\b([A-Z]{2,5})-(\d{1,5})((?:\/\d{1,5})*)\b/gi;
+  let m;
+  while ((m = re.exec(src))) {
+    push(m[1], m[2]);
+    for (const extra of (m[3] || "").split("/").filter(Boolean)) push(m[1], extra);
+  }
+  return out;
+}
+
+export function formatCardPresentation(card) {
+  const title = String(card?.title ?? "").trim();
+  const issues = [];
+  const addIssue = (ref) => {
+    if (ref && !issues.includes(ref)) issues.push(ref);
+  };
+  addIssue(extractIssueBadge(card?.external_ref));
+  const trailing = title.match(/(?:[\s,]*\(?#\d+\)?)+\s*$/);
+  const body = trailing && trailing.index > 0 ? title.slice(0, trailing.index).replace(/[\s,;:·-]+$/, "") : title;
+  for (const m of title.matchAll(/#(\d+)/g)) addIssue(`#${m[1]}`);
+
+  const tracks = orderTracks(card?.tracks);
+  const fullScopes = tracks.length
+    ? tracks.map((t) => t?.label || t?.repo).filter(Boolean)
+    : (Array.isArray(card?.scopes) ? card.scopes : []).filter(Boolean);
+  const scopes = [];
+  for (const full of fullScopes) {
+    const short = compactScope(full);
+    if (short && !scopes.some((x) => x.short === short)) scopes.push({ full: String(full), short });
+  }
+
+  return {
+    id: card?.id ?? "",
+    cleanTitle: body || title,
+    issue: issues[0] ?? null,
+    issues,
+    scopes,
+    scopeLabels: scopes.map((x) => x.short),
+    tickets: extractTicketTokens(title),
+  };
+}
+
+export function checkoutMachines(ws, localLabel = "This Mac") {
+  const list = Array.isArray(ws?.checkouts) ? ws.checkouts.filter((c) => c && (c.machine || c.local)) : [];
+  const out = [];
+  for (const c of list) {
+    const id = c.local ? "local" : String(c.machine);
+    if (out.some((x) => x.id === id)) continue;
+    out.push({
+      id,
+      label: c.local ? localLabel : String(c.machine),
+      machine: c.local ? null : String(c.machine),
+      local: Boolean(c.local),
+      online: c.local ? true : c.online !== false,
+      root: c.root || "",
+      wsId: c.ws_id || ws?.id || "",
+    });
+  }
+  out.sort((a, b) => Number(b.local) - Number(a.local));
+  return out;
+}
+
+export function formatCheckoutSummary(ws, localLabel = "This Mac") {
+  const machinesList = checkoutMachines(ws, localLabel);
+  if (!machinesList.length) {
+    return ws?.remote_machine ? String(ws.remote_machine) : "";
+  }
+  const names = machinesList.map((m) => m.label).join(", ");
+  if (machinesList.length === 1) return names;
+  return `${machinesList.length} Macs · ${names}`;
+}
+
+export function wsSyncBadge(ws) {
+  if (!ws) return null;
+  const mode = ws.sync_mode || (ws.remote_machine ? "remote-bridge" : "local");
+  if (mode === "hybrid") {
+    const st = ws.sync_state ?? {};
+    if (st.status === "error") return { kind: "hybrid", label: "Sync error", tone: "red", detail: st.error || "" };
+    if (st.status === "synced" || st.last_sync_ms) return { kind: "hybrid", label: "Hybrid synced", tone: "green", detail: st.repo || "" };
+    return { kind: "hybrid", label: "Hybrid", tone: null, detail: st.repo || "" };
+  }
+  if (mode === "remote-bridge" || ws.remote_machine) {
+    const remote = ws.remote_machine || checkoutMachines(ws).find((m) => !m.local)?.machine || "remote";
+    const offline = Boolean(ws.remote_offline) || checkoutMachines(ws).some((m) => m.machine === remote && !m.online);
+    if (offline) return { kind: "remote", label: "Offline", tone: "red", detail: remote };
+    return { kind: "remote", label: `Remote · ${remote}`, tone: null, detail: remote };
+  }
+  return null;
 }
 
 export function parsePlanLinesToBatch(text) {
