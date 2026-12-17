@@ -13,9 +13,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{
-    BoardConfig, BoardStore, Card, ColumnDef, ProjectManifest, SyncStateInfo,
-    effective_project_key, fnv1a_64, load_board, load_cards_with_paths, load_manifest,
-    next_card_id, remote_board, safe_card_filename, write_card, write_typed_json,
+    BoardConfig, BoardStore, Card, CardStep, ColumnDef, DecisionGate, EvidenceBadge, ExecTrack,
+    ProjectManifest, ScreenshotRef, SyncStateInfo, effective_project_key, fnv1a_64, load_board,
+    load_cards_with_paths, load_manifest, next_card_id, remote_board, safe_card_filename,
+    write_card, write_typed_json,
 };
 use crate::board_ops;
 use crate::machine::{self, AuthProfile, MachineConfig};
@@ -88,22 +89,46 @@ impl Drop for CloneLock {
     }
 }
 
-/// Resolves the effective `state_repo` URL/path: workspace `manifest.state_repo` overrides
-/// host-level `machine.state_repo`.
+/// Resolves the effective `state_repo` URL/path: explicit `manifest.state_repo` always opts in;
+/// machine-level `machine.state_repo` is inherited ONLY when `manifest.sync_enabled == true`
+/// and the workspace is not in the `Company` group.
 pub fn effective_state_repo(manifest: &ProjectManifest, machine: &MachineConfig) -> Option<String> {
-    manifest
+    if let Some(ws_repo) = manifest
         .state_repo
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            machine
-                .state_repo
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
+    {
+        return Some(ws_repo.to_string());
+    }
+    if !manifest.sync_enabled || manifest.group.trim().eq_ignore_ascii_case("company") {
+        return None;
+    }
+    machine
+        .state_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+/// Resolves the effective `state_repo` for a local workspace checkout, additionally requiring a
+/// non-empty git `project_key` (via `effective_project_key`) before inheriting `machine.state_repo`.
+pub fn effective_state_repo_for(
+    root: &Path,
+    manifest: &ProjectManifest,
+    machine: &MachineConfig,
+) -> Option<String> {
+    if let Some(ws_repo) = manifest
+        .state_repo
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(ws_repo.to_string());
+    }
+    effective_project_key(root, manifest)?;
+    effective_state_repo(manifest, machine)
 }
 
 /// Derives a deterministic `[a-z0-9-]` board slug from `project_key` (or `fallback_ws_id`).
@@ -136,16 +161,81 @@ fn sanitize_board_slug(raw: &str) -> String {
 }
 
 fn validate_state_repo(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.starts_with('-')
-        || trimmed
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
-    {
-        return Err(format!("invalid state_repo {raw:?}"));
-    }
-    Ok(paths::expand_tilde(trimmed))
+    let valid = machine::validate_state_repo_url(raw)?;
+    Ok(paths::expand_tilde(&valid))
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct LastSyncedStore {
+    #[serde(default)]
+    commits: BTreeMap<String, String>,
+}
+
+fn last_synced_key(board_slug: &str, ws_root: &Path) -> String {
+    format!("{board_slug}::{}", ws_root.to_string_lossy())
+}
+
+fn load_last_synced_commit(path: &Path, board_slug: &str, ws_root: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let store: LastSyncedStore = serde_json::from_str(&text).ok()?;
+    store
+        .commits
+        .get(&last_synced_key(board_slug, ws_root))
+        .cloned()
+        .filter(|s| !s.trim().is_empty())
+}
+
+fn save_last_synced_commit(
+    path: &Path,
+    board_slug: &str,
+    ws_root: &Path,
+    commit_sha: &str,
+) -> Result<(), String> {
+    let mut store = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<LastSyncedStore>(&text).ok())
+        .unwrap_or_default();
+    store.commits.insert(
+        last_synced_key(board_slug, ws_root),
+        commit_sha.trim().to_string(),
+    );
+    write_typed_json(path, &store)
+}
+
+fn load_base_card(
+    clone_dir: &Path,
+    base_commit: Option<&str>,
+    board_slug: &str,
+    card_id: &str,
+) -> Option<Card> {
+    let commit = base_commit.map(str::trim).filter(|s| !s.is_empty())?;
+    let spec = format!(
+        "{commit}:boards/{board_slug}/cards/{}.md",
+        safe_card_filename(card_id)
+    );
+    let raw = run_git_non_interactive(
+        Command::new("git")
+            .arg("-C")
+            .arg(clone_dir)
+            .args(["show", &spec]),
+        None,
+    )
+    .ok()?;
+    parse_card_markdown(&raw)
+}
+
+pub(crate) fn record_local_tombstone(
+    ws_root: &Path,
+    card_id: &str,
+    now_ms: u64,
+) -> Result<(), String> {
+    let path = ws_root.join(".flightdeck/tombstones.json");
+    let mut tomb = load_tombstones(&path);
+    tomb.deleted
+        .entry(card_id.to_string())
+        .and_modify(|ts| *ts = (*ts).max(now_ms))
+        .or_insert(now_ms);
+    write_typed_json(&path, &tomb)
 }
 
 fn repo_cache_slug(repo_url: &str) -> String {
@@ -557,6 +647,10 @@ fn manifest_synced_fields_equal(a: &ProjectManifest, b: &ProjectManifest) -> boo
         && a.autopilot_tool == b.autopilot_tool
         && a.autopilot_review_tool == b.autopilot_review_tool
         && a.autopilot_timeout_mins == b.autopilot_timeout_mins
+        && a.autopilot_machine == b.autopilot_machine
+        && a.autopilot_workers == b.autopilot_workers
+        && a.allow_parallel_scopes == b.allow_parallel_scopes
+        && a.autopilot_skip_permissions == b.autopilot_skip_permissions
         && a.gh_repo == b.gh_repo
         && a.gh_label == b.gh_label
         && a.id_prefix == b.id_prefix
@@ -579,9 +673,568 @@ fn apply_synced_manifest_fields(local: &mut ProjectManifest, remote: &ProjectMan
     local.autopilot_tool = remote.autopilot_tool.clone();
     local.autopilot_review_tool = remote.autopilot_review_tool.clone();
     local.autopilot_timeout_mins = remote.autopilot_timeout_mins;
+    local.autopilot_machine = remote.autopilot_machine.clone();
+    local.autopilot_workers = remote.autopilot_workers;
+    local.allow_parallel_scopes = remote.allow_parallel_scopes;
+    local.autopilot_skip_permissions = remote.autopilot_skip_permissions;
     local.gh_repo = remote.gh_repo.clone();
     local.gh_label = remote.gh_label.clone();
     local.id_prefix = remote.id_prefix.clone();
+}
+
+fn pick_scalar<T: PartialEq + Clone>(
+    base: Option<&T>,
+    local: &T,
+    remote: &T,
+    local_wins_tie: bool,
+) -> T {
+    if local == remote {
+        return local.clone();
+    }
+    if let Some(b) = base {
+        if local == b {
+            return remote.clone();
+        }
+        if remote == b {
+            return local.clone();
+        }
+    }
+    if local_wins_tie {
+        local.clone()
+    } else {
+        remote.clone()
+    }
+}
+
+fn pick_opt_scalar<T: PartialEq + Clone>(
+    base: Option<&Option<T>>,
+    local: &Option<T>,
+    remote: &Option<T>,
+    local_wins_tie: bool,
+) -> Option<T> {
+    if local == remote {
+        return local.clone();
+    }
+    if let Some(b) = base {
+        if local == b {
+            return remote.clone();
+        }
+        if remote == b {
+            return local.clone();
+        }
+    } else if local.is_some() != remote.is_some() {
+        return local.clone().or_else(|| remote.clone());
+    }
+    if local_wins_tie {
+        local.clone()
+    } else {
+        remote.clone()
+    }
+}
+
+fn merge_string_vec(base: Option<&[String]>, local: &[String], remote: &[String]) -> Vec<String> {
+    if local == remote {
+        return local.to_vec();
+    }
+    if let Some(b) = base {
+        if local == b {
+            return remote.to_vec();
+        }
+        if remote == b {
+            return local.to_vec();
+        }
+        let mut out = Vec::new();
+        for item in b {
+            if local.contains(item) && remote.contains(item) && !out.contains(item) {
+                out.push(item.clone());
+            }
+        }
+        for item in local {
+            if !b.contains(item) && !out.contains(item) {
+                out.push(item.clone());
+            }
+        }
+        for item in remote {
+            if !b.contains(item) && !out.contains(item) {
+                out.push(item.clone());
+            }
+        }
+        return out;
+    }
+    let mut out = local.to_vec();
+    for item in remote {
+        if !out.contains(item) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+fn merge_steps(local: &[CardStep], remote: &[CardStep], local_wins_tie: bool) -> Vec<CardStep> {
+    if local == remote {
+        return local.to_vec();
+    }
+    let step_key = |s: &CardStep| {
+        (
+            s.name.clone(),
+            s.status.clone(),
+            s.summary.clone(),
+            s.log.clone(),
+        )
+    };
+    let (first, second) = if local_wins_tie {
+        (remote, local)
+    } else {
+        (local, remote)
+    };
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::with_capacity(first.len() + second.len());
+    for s in first.iter().chain(second.iter()) {
+        if seen.insert(step_key(s)) {
+            out.push(s.clone());
+        }
+    }
+    out
+}
+
+fn track_key(t: &ExecTrack) -> String {
+    let lbl = t.label.trim();
+    if !lbl.is_empty() {
+        return lbl.to_ascii_lowercase();
+    }
+    let repo = t.repo.trim();
+    if !repo.is_empty() {
+        return repo.to_ascii_lowercase();
+    }
+    t.terminal
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn merge_single_track(
+    base: Option<&ExecTrack>,
+    local: &ExecTrack,
+    remote: &ExecTrack,
+    local_wins_tie: bool,
+) -> ExecTrack {
+    let pick_str = |b: Option<&String>, l: &String, r: &String| -> String {
+        if l == r {
+            return l.clone();
+        }
+        if let Some(bv) = b {
+            if l == bv {
+                return r.clone();
+            }
+            if r == bv {
+                return l.clone();
+            }
+        } else {
+            if l.trim().is_empty() && !r.trim().is_empty() {
+                return r.clone();
+            }
+            if r.trim().is_empty() && !l.trim().is_empty() {
+                return l.clone();
+            }
+        }
+        if local_wins_tie { l.clone() } else { r.clone() }
+    };
+
+    ExecTrack {
+        label: pick_str(base.map(|b| &b.label), &local.label, &remote.label),
+        status: pick_str(base.map(|b| &b.status), &local.status, &remote.status),
+        repo: pick_str(base.map(|b| &b.repo), &local.repo, &remote.repo),
+        branch: pick_str(base.map(|b| &b.branch), &local.branch, &remote.branch),
+        worktree: pick_str(base.map(|b| &b.worktree), &local.worktree, &remote.worktree),
+        merge: pick_opt_scalar(
+            base.map(|b| &b.merge),
+            &local.merge,
+            &remote.merge,
+            local_wins_tie,
+        ),
+        pr: pick_opt_scalar(base.map(|b| &b.pr), &local.pr, &remote.pr, local_wins_tie),
+        after: merge_string_vec(
+            base.map(|b| b.after.as_slice()),
+            &local.after,
+            &remote.after,
+        ),
+        terminal: pick_opt_scalar(
+            base.map(|b| &b.terminal),
+            &local.terminal,
+            &remote.terminal,
+            local_wins_tie,
+        ),
+    }
+}
+
+fn merge_tracks(
+    base: Option<&[ExecTrack]>,
+    local: &[ExecTrack],
+    remote: &[ExecTrack],
+    local_wins_tie: bool,
+) -> Vec<ExecTrack> {
+    if local == remote {
+        return local.to_vec();
+    }
+    if let Some(b) = base {
+        if local == b {
+            return remote.to_vec();
+        }
+        if remote == b {
+            return local.to_vec();
+        }
+    }
+    let mut base_map: BTreeMap<String, &ExecTrack> = BTreeMap::new();
+    if let Some(b) = base {
+        for t in b {
+            base_map.insert(track_key(t), t);
+        }
+    }
+    let local_map: BTreeMap<String, &ExecTrack> = local.iter().map(|t| (track_key(t), t)).collect();
+    let remote_map: BTreeMap<String, &ExecTrack> =
+        remote.iter().map(|t| (track_key(t), t)).collect();
+
+    let mut keys = Vec::new();
+    for t in remote.iter().chain(local.iter()) {
+        let k = track_key(t);
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+
+    let mut out = Vec::new();
+    for k in keys {
+        let bt = base_map.get(&k).copied();
+        match (local_map.get(&k).copied(), remote_map.get(&k).copied()) {
+            (Some(lt), Some(rt)) => out.push(merge_single_track(bt, lt, rt, local_wins_tie)),
+            (Some(lt), None) => {
+                if bt.is_none_or(|b| b != lt) {
+                    out.push(lt.clone());
+                }
+            }
+            (None, Some(rt)) => {
+                if bt.is_none_or(|b| b != rt) {
+                    out.push(rt.clone());
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    out
+}
+
+fn merge_evidence(
+    base: Option<&[EvidenceBadge]>,
+    local: &[EvidenceBadge],
+    remote: &[EvidenceBadge],
+    local_wins_tie: bool,
+) -> Vec<EvidenceBadge> {
+    if local == remote {
+        return local.to_vec();
+    }
+    if let Some(b) = base {
+        if local == b {
+            return remote.to_vec();
+        }
+        if remote == b {
+            return local.to_vec();
+        }
+    }
+    let mut base_map: BTreeMap<&str, &EvidenceBadge> = BTreeMap::new();
+    if let Some(b) = base {
+        for ev in b {
+            base_map.insert(ev.text.as_str(), ev);
+        }
+    }
+    let local_map: BTreeMap<&str, &EvidenceBadge> =
+        local.iter().map(|e| (e.text.as_str(), e)).collect();
+    let remote_map: BTreeMap<&str, &EvidenceBadge> =
+        remote.iter().map(|e| (e.text.as_str(), e)).collect();
+
+    let mut keys: Vec<&str> = Vec::new();
+    for ev in remote.iter().chain(local.iter()) {
+        if !keys.contains(&ev.text.as_str()) {
+            keys.push(ev.text.as_str());
+        }
+    }
+
+    let mut out = Vec::new();
+    for k in keys {
+        let be = base_map.get(k).copied();
+        match (local_map.get(k).copied(), remote_map.get(k).copied()) {
+            (Some(le), Some(re)) => {
+                let ok = pick_scalar(be.map(|b| &b.ok), &le.ok, &re.ok, local_wins_tie);
+                out.push(EvidenceBadge {
+                    text: le.text.clone(),
+                    ok,
+                });
+            }
+            (Some(le), None) => {
+                if be.is_none_or(|b| b != le) {
+                    out.push(le.clone());
+                }
+            }
+            (None, Some(re)) => {
+                if be.is_none_or(|b| b != re) {
+                    out.push(re.clone());
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    out
+}
+
+fn merge_screenshots(
+    base: Option<&[ScreenshotRef]>,
+    local: &[ScreenshotRef],
+    remote: &[ScreenshotRef],
+) -> Vec<ScreenshotRef> {
+    if local == remote {
+        return local.to_vec();
+    }
+    if let Some(b) = base {
+        if local == b {
+            return remote.to_vec();
+        }
+        if remote == b {
+            return local.to_vec();
+        }
+    }
+    let shot_key = |s: &ScreenshotRef| (s.label.clone(), s.path.clone());
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for s in remote.iter().chain(local.iter()) {
+        if seen.insert(shot_key(s)) {
+            out.push(s.clone());
+        }
+    }
+    out
+}
+
+fn merge_decisions(
+    base: Option<&[DecisionGate]>,
+    local: &[DecisionGate],
+    remote: &[DecisionGate],
+    local_wins_tie: bool,
+) -> Vec<DecisionGate> {
+    if local == remote {
+        return local.to_vec();
+    }
+    if let Some(b) = base {
+        if local == b {
+            return remote.to_vec();
+        }
+        if remote == b {
+            return local.to_vec();
+        }
+    }
+    let mut base_map: BTreeMap<&str, &DecisionGate> = BTreeMap::new();
+    if let Some(b) = base {
+        for d in b {
+            base_map.insert(d.id.as_str(), d);
+        }
+    }
+    let local_map: BTreeMap<&str, &DecisionGate> =
+        local.iter().map(|d| (d.id.as_str(), d)).collect();
+    let remote_map: BTreeMap<&str, &DecisionGate> =
+        remote.iter().map(|d| (d.id.as_str(), d)).collect();
+
+    let mut keys: Vec<&str> = Vec::new();
+    for d in remote.iter().chain(local.iter()) {
+        if !keys.contains(&d.id.as_str()) {
+            keys.push(d.id.as_str());
+        }
+    }
+
+    let mut out = Vec::new();
+    for k in keys {
+        let bd = base_map.get(k).copied();
+        match (local_map.get(k).copied(), remote_map.get(k).copied()) {
+            (Some(ld), Some(rd)) => {
+                let picked = match (ld.picked, rd.picked) {
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    _ => pick_opt_scalar(
+                        bd.map(|b| &b.picked),
+                        &ld.picked,
+                        &rd.picked,
+                        local_wins_tie,
+                    ),
+                };
+                out.push(DecisionGate {
+                    id: ld.id.clone(),
+                    title: pick_scalar(bd.map(|b| &b.title), &ld.title, &rd.title, local_wins_tie),
+                    options: pick_scalar(
+                        bd.map(|b| &b.options),
+                        &ld.options,
+                        &rd.options,
+                        local_wins_tie,
+                    ),
+                    picked,
+                });
+            }
+            (Some(ld), None) => {
+                if bd.is_none_or(|b| b != ld) {
+                    out.push(ld.clone());
+                }
+            }
+            (None, Some(rd)) => {
+                if bd.is_none_or(|b| b != rd) {
+                    out.push(rd.clone());
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    out
+}
+
+fn merge_cards_3way(
+    base: Option<&Card>,
+    local: &Card,
+    remote: &Card,
+    local_wins_tie: bool,
+    now_ms: u64,
+) -> Card {
+    let started_at_ms = match (local.started_at_ms, remote.started_at_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let last_activity_ms = match (local.last_activity_ms, remote.last_activity_ms) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let created_at_ms = match (local.created_at_ms, remote.created_at_ms) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    let merged_ts = local
+        .updated_at_ms
+        .unwrap_or(0)
+        .max(remote.updated_at_ms.unwrap_or(0))
+        .max(now_ms);
+
+    Card {
+        id: local.id.clone(),
+        title: pick_scalar(
+            base.map(|b| &b.title),
+            &local.title,
+            &remote.title,
+            local_wins_tie,
+        ),
+        col: pick_scalar(
+            base.map(|b| &b.col),
+            &local.col,
+            &remote.col,
+            local_wins_tie,
+        ),
+        scopes: merge_string_vec(
+            base.map(|b| b.scopes.as_slice()),
+            &local.scopes,
+            &remote.scopes,
+        ),
+        needs: merge_string_vec(
+            base.map(|b| b.needs.as_slice()),
+            &local.needs,
+            &remote.needs,
+        ),
+        owner_machine: pick_opt_scalar(
+            base.map(|b| &b.owner_machine),
+            &local.owner_machine,
+            &remote.owner_machine,
+            local_wins_tie,
+        ),
+        attempt_epoch: local.attempt_epoch.max(remote.attempt_epoch),
+        last_writer_model: pick_opt_scalar(
+            base.map(|b| &b.last_writer_model),
+            &local.last_writer_model,
+            &remote.last_writer_model,
+            local_wins_tie,
+        ),
+        head_sha: pick_opt_scalar(
+            base.map(|b| &b.head_sha),
+            &local.head_sha,
+            &remote.head_sha,
+            local_wins_tie,
+        ),
+        stale_evidence: pick_scalar(
+            base.map(|b| &b.stale_evidence),
+            &local.stale_evidence,
+            &remote.stale_evidence,
+            local_wins_tie,
+        ),
+        hold_reason: pick_opt_scalar(
+            base.map(|b| &b.hold_reason),
+            &local.hold_reason,
+            &remote.hold_reason,
+            local_wins_tie,
+        ),
+        tracks: merge_tracks(
+            base.map(|b| b.tracks.as_slice()),
+            &local.tracks,
+            &remote.tracks,
+            local_wins_tie,
+        ),
+        evidence: merge_evidence(
+            base.map(|b| b.evidence.as_slice()),
+            &local.evidence,
+            &remote.evidence,
+            local_wins_tie,
+        ),
+        screenshots: merge_screenshots(
+            base.map(|b| b.screenshots.as_slice()),
+            &local.screenshots,
+            &remote.screenshots,
+        ),
+        decisions: merge_decisions(
+            base.map(|b| b.decisions.as_slice()),
+            &local.decisions,
+            &remote.decisions,
+            local_wins_tie,
+        ),
+        brief: merge_string_vec(
+            base.map(|b| b.brief.as_slice()),
+            &local.brief,
+            &remote.brief,
+        ),
+        steps: merge_steps(&local.steps, &remote.steps, local_wins_tie),
+        external_ref: pick_opt_scalar(
+            base.map(|b| &b.external_ref),
+            &local.external_ref,
+            &remote.external_ref,
+            local_wins_tie,
+        ),
+        summary_changed: pick_opt_scalar(
+            base.map(|b| &b.summary_changed),
+            &local.summary_changed,
+            &remote.summary_changed,
+            local_wins_tie,
+        ),
+        summary_verified: pick_opt_scalar(
+            base.map(|b| &b.summary_verified),
+            &local.summary_verified,
+            &remote.summary_verified,
+            local_wins_tie,
+        ),
+        summary_risk: pick_opt_scalar(
+            base.map(|b| &b.summary_risk),
+            &local.summary_risk,
+            &remote.summary_risk,
+            local_wins_tie,
+        ),
+        started_at_ms,
+        last_activity_ms,
+        created_at_ms,
+        updated_at_ms: Some(merged_ts),
+        priority: pick_scalar(
+            base.map(|b| &b.priority),
+            &local.priority,
+            &remote.priority,
+            local_wins_tie,
+        ),
+    }
 }
 
 fn serialize_remote_project_json(manifest: &ProjectManifest, updated_at_ms: u64) -> Value {
@@ -624,9 +1277,12 @@ struct MergeCounts {
 
 fn merge_workspace_and_board_dir(
     ws_root: &Path,
-    board_dir: &Path,
+    clone_dir: &Path,
+    board_slug: &str,
+    base_commit: Option<&str>,
     project_key: Option<&str>,
 ) -> Result<MergeCounts, String> {
+    let board_dir = clone_dir.join("boards").join(board_slug);
     let fd_dir = ws_root.join(".flightdeck");
     let local_project_path = fd_dir.join("project.json");
     let local_board_path = fd_dir.join("board.json");
@@ -739,6 +1395,14 @@ fn merge_workspace_and_board_dir(
                     let _ = std::fs::remove_file(r_path);
                     continue;
                 }
+                if let Some(base_card) = load_base_card(clone_dir, base_commit, board_slug, &id)
+                    && cards_semantically_equal(r_card, &base_card)
+                {
+                    merged_tomb.deleted.insert(id.clone(), now);
+                    let _ = std::fs::remove_file(r_path);
+                    pushed += 1;
+                    continue;
+                }
                 write_card(ws_root, r_card)?;
                 local_changed = true;
                 pulled += 1;
@@ -747,6 +1411,14 @@ fn merge_workspace_and_board_dir(
             (Some((l_card, l_path, l_mtime)), None) => {
                 let l_ts = card_recency_ms(l_card, *l_mtime);
                 if tomb_ts.is_some_and(|del| del >= l_ts) {
+                    let _ = std::fs::remove_file(l_path);
+                    local_changed = true;
+                    continue;
+                }
+                if let Some(base_card) = load_base_card(clone_dir, base_commit, board_slug, &id)
+                    && cards_semantically_equal(l_card, &base_card)
+                {
+                    merged_tomb.deleted.insert(id.clone(), now);
                     let _ = std::fs::remove_file(l_path);
                     local_changed = true;
                     continue;
@@ -770,20 +1442,24 @@ fn merge_workspace_and_board_dir(
                     final_cards.insert(l_card.id.clone(), l_card.clone());
                     continue;
                 }
-                if is_same_logical_card(l_card, r_card) {
+                let base_card = load_base_card(clone_dir, base_commit, board_slug, &id);
+                if base_card.is_some() || is_same_logical_card(l_card, r_card) {
                     let l_rank = (l_ts, l_card.steps.len() + l_card.attempt_epoch as usize);
                     let r_rank = (r_ts, r_card.steps.len() + r_card.attempt_epoch as usize);
-                    if r_rank > l_rank {
-                        write_card(ws_root, r_card)?;
+                    let local_wins_tie = l_rank >= r_rank;
+                    let merged =
+                        merge_cards_3way(base_card.as_ref(), l_card, r_card, local_wins_tie, now);
+                    if !cards_semantically_equal(&merged, l_card) {
+                        write_card(ws_root, &merged)?;
                         local_changed = true;
                         pulled += 1;
-                        final_cards.insert(r_card.id.clone(), r_card.clone());
-                    } else {
-                        let md = format_card_markdown(l_card)?;
+                    }
+                    if !cards_semantically_equal(&merged, r_card) {
+                        let md = format_card_markdown(&merged)?;
                         paths::write_atomic(r_path, md.as_bytes()).map_err(|e| e.to_string())?;
                         pushed += 1;
-                        final_cards.insert(l_card.id.clone(), l_card.clone());
                     }
+                    final_cards.insert(merged.id.clone(), merged);
                 } else {
                     let l_created = card_created_ms(l_card, *l_mtime);
                     let r_created = card_created_ms(r_card, *r_mtime);
@@ -873,7 +1549,20 @@ fn sync_workspace_state_impl(
     let project_key = effective_project_key(&ws_root, &manifest);
     let board_slug = board_slug_for(project_key.as_deref(), &local_ws_id);
 
-    let Some(raw_repo) = effective_state_repo(&manifest, &machine_cfg) else {
+    let Some(raw_repo) = effective_state_repo_for(&ws_root, &manifest, &machine_cfg) else {
+        let note = if manifest.group.trim().eq_ignore_ascii_case("company") {
+            "Company workspace requires explicit manifest.state_repo"
+        } else if project_key.is_none() {
+            "Workspace has no git project_key"
+        } else if machine_cfg
+            .state_repo
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            "Sync not enabled for this workspace (set sync_enabled: true or manifest.state_repo)"
+        } else {
+            "No state_repo configured"
+        };
         return Ok(StateSyncReport {
             workspace_id: local_ws_id,
             board_slug,
@@ -881,10 +1570,11 @@ fn sync_workspace_state_impl(
             pushed: 0,
             conflicts_rebased: 0,
             status: "skipped".into(),
-            note: "No state_repo configured".into(),
+            note: note.into(),
         });
     };
 
+    let redacted_repo = machine::redact_repo_url(&raw_repo);
     let ctx = SyncContext {
         local_ws_id: &local_ws_id,
         ws_root: &ws_root,
@@ -903,7 +1593,7 @@ fn sync_workspace_state_impl(
             store.set_sync_state(
                 &local_ws_id,
                 SyncStateInfo {
-                    repo: Some(raw_repo),
+                    repo: Some(redacted_repo),
                     last_sync_ms: Some(paths::now_ms()),
                     status: "synced".into(),
                     error: None,
@@ -920,7 +1610,7 @@ fn sync_workspace_state_impl(
             store.set_sync_state(
                 &local_ws_id,
                 SyncStateInfo {
-                    repo: Some(raw_repo),
+                    repo: Some(redacted_repo),
                     last_sync_ms: Some(paths::now_ms()),
                     status: "error".into(),
                     error: Some(err.clone()),
@@ -949,11 +1639,12 @@ fn sync_workspace_state_inner(ctx: &SyncContext<'_>) -> Result<(StateSyncReport,
     let slug_hash = repo_cache_slug(&repo_url);
     let _lock = CloneLock::acquire(&ctx.cache_root.join(format!("{slug_hash}.lock")))?;
     let clone_dir = ctx.cache_root.join(&slug_hash);
+    let last_synced_path = ctx.cache_root.join(format!("{slug_hash}.last-synced.json"));
+    let base_commit = load_last_synced_commit(&last_synced_path, ctx.board_slug, ctx.ws_root);
     let profile = resolve_sync_profile(ctx.manifest, ctx.machine_cfg);
 
     let mut branch = ensure_clone_synced(&repo_url, &clone_dir, profile)?;
     let board_rel = format!("boards/{}", ctx.board_slug);
-    let board_dir = clone_dir.join(&board_rel);
 
     let mut total_pulled = 0usize;
     let mut total_pushed = 0usize;
@@ -961,7 +1652,13 @@ fn sync_workspace_state_inner(ctx: &SyncContext<'_>) -> Result<(StateSyncReport,
     let mut any_local_changed = false;
 
     for attempt in 0..2 {
-        let counts = merge_workspace_and_board_dir(ctx.ws_root, &board_dir, ctx.project_key)?;
+        let counts = merge_workspace_and_board_dir(
+            ctx.ws_root,
+            &clone_dir,
+            ctx.board_slug,
+            base_commit.as_deref(),
+            ctx.project_key,
+        )?;
         total_pulled += counts.pulled;
         total_pushed += counts.pushed;
         total_conflicts += counts.conflicts_rebased;
@@ -1033,6 +1730,19 @@ fn sync_workspace_state_inner(ctx: &SyncContext<'_>) -> Result<(StateSyncReport,
         }
     }
 
+    if let Ok(head_sha) = run_git_non_interactive(
+        Command::new("git")
+            .arg("-C")
+            .arg(&clone_dir)
+            .args(["rev-parse", "--verify", "HEAD"]),
+        None,
+    ) {
+        let sha = head_sha.trim();
+        if !sha.is_empty() {
+            let _ = save_last_synced_commit(&last_synced_path, ctx.board_slug, ctx.ws_root, sha);
+        }
+    }
+
     let note = if total_pulled == 0 && total_pushed == 0 && total_conflicts == 0 {
         "Up to date".into()
     } else if total_conflicts > 0 {
@@ -1068,7 +1778,7 @@ pub fn sync_all_state_repos(store: &BoardStore) -> Vec<StateSyncReport> {
         let Ok(manifest) = load_manifest(&root) else {
             continue;
         };
-        if effective_state_repo(&manifest, &machine_cfg).is_none() {
+        if effective_state_repo_for(&root, &manifest, &machine_cfg).is_none() {
             continue;
         }
         let pk = effective_project_key(&root, &manifest);
@@ -1315,6 +2025,23 @@ mod tests {
         assert_eq!(skipped.status, "skipped");
 
         machine::set_state_repo(&mac_a_cfg.join("machine.json"), Some(bare_url.clone())).unwrap();
+        let opt_in_skipped =
+            sync_workspace_state_with_cache(&store_a, "osshop", &mac_a_cache).unwrap();
+        assert_eq!(
+            opt_in_skipped.status, "skipped",
+            "must stay skipped until sync_enabled is explicitly enabled"
+        );
+        store_a
+            .patch_project(
+                "osshop",
+                ProjectPatch {
+                    sync_enabled: Some(true),
+                    ..Default::default()
+                },
+                false,
+                Actor::Human,
+            )
+            .unwrap();
 
         let mut manifest_b = store_b
             .init_and_register(
@@ -1326,6 +2053,7 @@ mod tests {
             .unwrap();
         manifest_b.profile = Some("secret-host-profile".into());
         manifest_b.id_prefix = Some("FD".into());
+        manifest_b.sync_enabled = true;
         write_typed_json(&shopms_dir.join(".flightdeck/project.json"), &manifest_b).unwrap();
 
         let custom_cols = vec![
@@ -1590,6 +2318,70 @@ mod tests {
         );
 
         store_a
+            .move_card_as("osshop", "FD-3", "swarm", Actor::Human)
+            .unwrap();
+        store_b
+            .link_terminal("shopms", "FD-3", "t-test-1", None)
+            .unwrap();
+        sync_workspace_state_with_cache(&store_a, "osshop", &mac_a_cache).unwrap();
+        sync_workspace_state_with_cache(&store_b, "shopms", &mac_b_cache).unwrap();
+        sync_workspace_state_with_cache(&store_a, "osshop", &mac_a_cache).unwrap();
+
+        let merged_a = load_cards(&osshop_dir)
+            .into_iter()
+            .find(|c| c.id == "FD-3")
+            .unwrap();
+        let merged_b = load_cards(&shopms_dir)
+            .into_iter()
+            .find(|c| c.id == "FD-3")
+            .unwrap();
+        assert_eq!(merged_a.col, "swarm");
+        assert_eq!(merged_b.col, "swarm");
+        assert!(
+            merged_a
+                .tracks
+                .iter()
+                .any(|t| t.terminal.as_deref() == Some("t-test-1")),
+            "Mac A must keep Mac B's linked terminal"
+        );
+        assert!(
+            merged_b
+                .tracks
+                .iter()
+                .any(|t| t.terminal.as_deref() == Some("t-test-1")),
+            "Mac B must keep its linked terminal alongside Mac A's move"
+        );
+
+        assert!(
+            store_a.delete_card("osshop", "FD-2", Actor::Agent).is_err(),
+            "agents must not delete cards"
+        );
+        store_a.delete_card("osshop", "FD-2", Actor::Human).unwrap();
+        sync_workspace_state_with_cache(&store_a, "osshop", &mac_a_cache).unwrap();
+        sync_workspace_state_with_cache(&store_b, "shopms", &mac_b_cache).unwrap();
+        sync_workspace_state_with_cache(&store_a, "osshop", &mac_a_cache).unwrap();
+        assert!(
+            !load_cards(&osshop_dir).iter().any(|c| c.id == "FD-2"),
+            "deleted card must not resurrect on Mac A"
+        );
+        assert!(
+            !load_cards(&shopms_dir).iter().any(|c| c.id == "FD-2"),
+            "tombstone must propagate delete to Mac B"
+        );
+
+        std::fs::remove_file(osshop_dir.join(".flightdeck/tasks/FD-1.json")).unwrap();
+        sync_workspace_state_with_cache(&store_a, "osshop", &mac_a_cache).unwrap();
+        sync_workspace_state_with_cache(&store_b, "shopms", &mac_b_cache).unwrap();
+        assert!(
+            !load_cards(&osshop_dir).iter().any(|c| c.id == "FD-1"),
+            "base-tracked removal must not resurrect unmodified card"
+        );
+        assert!(
+            !load_cards(&shopms_dir).iter().any(|c| c.id == "FD-1"),
+            "base-tracked removal must propagate to peer"
+        );
+
+        store_a
             .patch_project(
                 "osshop",
                 ProjectPatch {
@@ -1601,6 +2393,118 @@ mod tests {
             )
             .unwrap();
         poke_peer_machines(&store_a, "osshop");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn opt_in_sync_skips_company_unkeyed_and_disabled_and_redacts_secrets() {
+        let root = temp_dir("opt-in-privacy");
+        let bare = root.join("state.git");
+        init_bare_repo(&bare);
+        let bare_url = bare.to_string_lossy().into_owned();
+        let cache_dir = root.join("cache");
+
+        let company_dir = root.join("bfg");
+        let unkeyed_dir = root.join("azluma");
+        let disabled_dir = root.join("postluma");
+        let opted_dir = root.join("shopms");
+        init_project_repo(&company_dir, "git@github.com:digiex-asia/bfg-fo-doc.git");
+        std::fs::create_dir_all(&unkeyed_dir).unwrap();
+        init_project_repo(&disabled_dir, "git@github.com:user/postluma.git");
+        init_project_repo(&opted_dir, "git@github.com:thanhnhoncntt/shopms.git");
+
+        let store = BoardStore::new(
+            root.join("workspaces.json"),
+            root.join("machine.json"),
+            Arc::new(|| {}),
+        );
+        store
+            .save_machine(MachineConfig {
+                machine_id: "mac-priv".into(),
+                hc_name: "mac-priv".into(),
+                state_repo: Some(bare_url),
+                ..Default::default()
+            })
+            .unwrap();
+
+        store
+            .init_and_register(&company_dir, "simple", Some("BFG"), Some("Company"))
+            .unwrap();
+        store
+            .init_and_register(&unkeyed_dir, "simple", Some("Azluma"), Some("Personal"))
+            .unwrap();
+        store
+            .init_and_register(&disabled_dir, "simple", Some("PostLuma"), Some("Personal"))
+            .unwrap();
+        store
+            .init_and_register(&opted_dir, "simple", Some("ShopMS"), Some("Personal"))
+            .unwrap();
+
+        for ws_id in ["bfg", "azluma", "shopms"] {
+            store
+                .patch_project(
+                    ws_id,
+                    ProjectPatch {
+                        sync_enabled: Some(true),
+                        ..Default::default()
+                    },
+                    false,
+                    Actor::Human,
+                )
+                .unwrap();
+        }
+        let mut legacy_shop = load_manifest(&opted_dir).unwrap();
+        legacy_shop.project_key = None;
+        write_typed_json(&opted_dir.join(".flightdeck/project.json"), &legacy_shop).unwrap();
+
+        assert_eq!(
+            sync_workspace_state_with_cache(&store, "bfg", &cache_dir)
+                .unwrap()
+                .status,
+            "skipped"
+        );
+        assert_eq!(
+            sync_workspace_state_with_cache(&store, "azluma", &cache_dir)
+                .unwrap()
+                .status,
+            "skipped"
+        );
+        assert_eq!(
+            sync_workspace_state_with_cache(&store, "postluma", &cache_dir)
+                .unwrap()
+                .status,
+            "skipped"
+        );
+        assert_eq!(
+            sync_workspace_state_with_cache(&store, "shopms", &cache_dir)
+                .unwrap()
+                .status,
+            "synced"
+        );
+
+        let view = store.view_json();
+        let ws_list = view["workspaces"].as_array().unwrap();
+        let mode_of = |id: &str| {
+            ws_list.iter().find(|w| w["id"] == id).unwrap()["sync_mode"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(mode_of("bfg"), "local");
+        assert_eq!(mode_of("azluma"), "local");
+        assert_eq!(mode_of("postluma"), "local");
+        assert_eq!(mode_of("shopms"), "hybrid");
+
+        let mut cfg = machine::load_machine_from(&root.join("machine.json"));
+        cfg.state_repo = Some("https://user:TOP_SECRET_TOKEN@github.com/org/state.git".into());
+        machine::save_machine_to(&root.join("machine.json"), &cfg).unwrap();
+        let redacted_view = store.view_json().to_string();
+        assert!(
+            !redacted_view.contains("TOP_SECRET_TOKEN"),
+            "view_json must redact credentials from state_repo"
+        );
+        assert!(redacted_view.contains("https://github.com/org/state.git"));
 
         let _ = std::fs::remove_dir_all(&root);
     }

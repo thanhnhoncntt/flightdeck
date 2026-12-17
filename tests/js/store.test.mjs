@@ -32,6 +32,9 @@ import {
   checkoutMachines,
   formatCheckoutSummary,
   wsSyncBadge,
+  redactRepoUrl,
+  planRunTarget,
+  workspaceMatchesSpace,
 } from "../../app/mods/flightdeck/store.js";
 
 test("buildSwarmModel builds recursive trees for both local and remote sub-sessions", () => {
@@ -1044,4 +1047,90 @@ test("checkout helpers summarise dual-machine workspaces and sync badges", () =>
   assert.equal(wsSyncBadge({ id: "l", sync_mode: "local" }), null);
   assert.equal(formatCheckoutSummary({ id: "l" }), "");
   assert.equal(formatCheckoutSummary({ id: "one", checkouts: [{ machine: "m", local: true, root: "/x" }] }), "This Mac");
+});
+
+test("redactRepoUrl strips credentials from state repo URLs before they reach the UI", () => {
+  assert.equal(redactRepoUrl("https://user:ghp_SECRET@github.com/me/state.git"), "https://github.com/me/state.git");
+  assert.equal(redactRepoUrl("git@github.com:me/state.git"), "git@github.com:me/state.git");
+  assert.equal(redactRepoUrl("push to https://x:tok@host/r.git failed"), "push to https://host/r.git failed");
+  assert.equal(redactRepoUrl(null), "");
+  const badge = wsSyncBadge({ sync_mode: "hybrid", sync_state: { status: "synced", repo: "https://u:TOKEN@github.com/me/s.git" } });
+  assert.ok(!badge.detail.includes("TOKEN"));
+  const err = wsSyncBadge({ sync_mode: "hybrid", sync_state: { status: "error", error: "fatal: https://u:TOKEN@h/r.git denied" } });
+  assert.ok(!err.detail.includes("TOKEN"));
+});
+
+test("planRunTarget picks the remote checkout folder by path, ignores swapped space names, and falls back to space.new", () => {
+  const ws = {
+    id: "osshop",
+    name: "ShopMS",
+    root: "/Users/me/osshop",
+    checkouts: [
+      { machine: "macbook-pro-2", root: "/Users/me/osshop", local: true, ws_id: "osshop", online: true },
+      { machine: "nhons-macbook-pro", root: "/Users/nhonnguyen/Projects/shopms", local: false, ws_id: "shopms", online: true },
+    ],
+  };
+  const spaces = [
+    { id: "s-local", name: "osshop", folder: "/Users/me/osshop" },
+    { id: "nhons-macbook-pro/s1", name: "postluma", folder: "/Users/nhonnguyen/Projects/shopms", machine: "nhons-macbook-pro" },
+    { id: "nhons-macbook-pro/s2", name: "shopms", folder: "/Users/nhonnguyen/Projects/postluma", machine: "nhons-macbook-pro" },
+  ];
+
+  const remote = planRunTarget({ machine: "nhons-macbook-pro", folder: "/Users/me/osshop" }, ws, spaces, "macbook-pro-2");
+  assert.deepEqual(remote, {
+    isRemote: true,
+    machine: "nhons-macbook-pro",
+    folder: "/Users/nhonnguyen/Projects/shopms",
+    spaceId: "nhons-macbook-pro/s1",
+    command: "tab.new",
+  });
+
+  const remoteWt = planRunTarget(
+    { machine: "nhons-macbook-pro", folder: "/Users/nhonnguyen/Projects/shopms/.flightdeck/worktrees/FD-5" },
+    ws,
+    spaces,
+    "macbook-pro-2",
+  );
+  assert.equal(remoteWt.folder, "/Users/nhonnguyen/Projects/shopms/.flightdeck/worktrees/FD-5");
+  assert.equal(remoteWt.spaceId, "nhons-macbook-pro/s1");
+
+  const noSpace = planRunTarget({ machine: "nhons-macbook-pro" }, ws, spaces.slice(0, 1), "macbook-pro-2");
+  assert.equal(noSpace.command, "space.new");
+  assert.equal(noSpace.folder, "/Users/nhonnguyen/Projects/shopms");
+
+  const local = planRunTarget({ machine: "macbook-pro-2", folder: "/Users/me/osshop/.flightdeck/worktrees/FD-1" }, ws, spaces, "macbook-pro-2");
+  assert.equal(local.isRemote, false);
+  assert.equal(local.folder, "/Users/me/osshop/.flightdeck/worktrees/FD-1");
+  assert.equal(local.spaceId, "s-local");
+  assert.equal(local.command, "tab.new");
+
+  const agents = [{ address: "nhons-macbook-pro/t1", space: "nhons-macbook-pro/s2", tab_name: "agy-rev320", status: "working" }];
+  assert.equal(
+    resolveActiveCardAgent({ id: "FD-5", title: "BL-320 x" }, agents, [{ address: "nhons-macbook-pro/t1", state: "live" }], { ws, spaces }),
+    null,
+    "a remote space named shopms but pointing at postluma is not this workspace",
+  );
+  const agentsOk = [{ address: "nhons-macbook-pro/t2", space: "nhons-macbook-pro/s1", tab_name: "agy-rev320", status: "working" }];
+  assert.equal(
+    resolveActiveCardAgent({ id: "FD-5", title: "BL-320 x" }, agentsOk, [{ address: "nhons-macbook-pro/t2", state: "live" }], { ws, spaces }).address,
+    "nhons-macbook-pro/t2",
+  );
+});
+
+test("workspaceMatchesSpace matches checkout roots per machine and resolveRunFolder keeps a remote plan folder", () => {
+  const ws = {
+    id: "osshop",
+    name: "ShopMS",
+    root: "/Users/me/osshop",
+    checkouts: [
+      { machine: "mbp2", root: "/Users/me/osshop", local: true },
+      { machine: "nhons-macbook-pro", root: "/Users/nhon/shopms", local: false },
+    ],
+  };
+  assert.equal(workspaceMatchesSpace(ws, { id: "nhons-macbook-pro/s1", name: "postluma", folder: "/Users/nhon/shopms", machine: "nhons-macbook-pro" }), true);
+  assert.equal(workspaceMatchesSpace(ws, { id: "other/s1", name: "x", folder: "/Users/nhon/shopms", machine: "other" }), false);
+  assert.equal(workspaceMatchesSpace(ws, { id: "s9", name: "x", folder: "/Users/nhon/elsewhere" }), false);
+
+  const plan = { machine: "nhons-macbook-pro", folder: "/Users/nhon/shopms/.flightdeck/worktrees/FD-5" };
+  assert.equal(resolveRunFolder(plan, { folder: "/Users/nhon/postluma" }, ws, "mbp2"), "/Users/nhon/shopms/.flightdeck/worktrees/FD-5");
 });

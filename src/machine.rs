@@ -157,25 +157,97 @@ pub fn normalize_git_remote_key(url: &str) -> Option<String> {
     Some(format!("{host}/{path}"))
 }
 
+/// Validates a `state_repo` URL or local path, rejecting empty values, leading `-`,
+/// whitespace/control chars, git remote helpers (`ext::`), and embedded HTTP(S)/password credentials.
+pub fn validate_state_repo_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+    {
+        return Err(format!("invalid state_repo {raw:?}"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("ext::") || lower.starts_with("fd::") {
+        return Err(format!("invalid state_repo {raw:?}: unsafe git helper"));
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        if let Some((userinfo, _)) = authority.rsplit_once('@')
+            && (scheme.eq_ignore_ascii_case("http")
+                || scheme.eq_ignore_ascii_case("https")
+                || userinfo.contains(':'))
+        {
+            return Err(
+                "state_repo must not embed credentials/userinfo; use SSH keys, credential helper, or an AuthProfile"
+                    .into(),
+            );
+        }
+    } else if let Some((userinfo, rest)) = trimmed.split_once('@')
+        && !userinfo.contains('/')
+        && rest.contains(':')
+        && userinfo.contains(':')
+    {
+        return Err(
+            "state_repo must not embed credentials/userinfo; use SSH keys, credential helper, or an AuthProfile"
+                .into(),
+        );
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Redacts embedded credentials/userinfo from a git repository URL before displaying it in UI/JSON.
+pub fn redact_repo_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let (authority, tail) = match rest.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (rest, None),
+        };
+        if let Some((userinfo, host_port)) = authority.rsplit_once('@')
+            && (scheme.eq_ignore_ascii_case("http")
+                || scheme.eq_ignore_ascii_case("https")
+                || userinfo.contains(':'))
+        {
+            return match tail {
+                Some(p) => format!("{scheme}://{host_port}/{p}"),
+                None => format!("{scheme}://{host_port}"),
+            };
+        }
+        return trimmed.to_string();
+    }
+    if let Some((userinfo, rest)) = trimmed.split_once('@')
+        && !userinfo.contains('/')
+        && rest.contains(':')
+        && userinfo.contains(':')
+    {
+        let user = userinfo.split(':').next().unwrap_or("git");
+        return format!("{user}@{rest}");
+    }
+    trimmed.to_string()
+}
+
 /// Validates and persists `state_repo` in `machine.json` at `path`.
 pub fn set_state_repo(path: &Path, url: Option<String>) -> Result<MachineConfig, String> {
     let validated = match url {
         None => None,
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty()
-                || trimmed.starts_with('-')
-                || trimmed
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
-            {
-                return Err(format!("invalid state_repo {raw:?}"));
-            }
-            Some(trimmed.to_string())
-        }
+        Some(raw) => Some(validate_state_repo_url(&raw)?),
     };
     let mut cfg = load_machine_from(path);
     cfg.state_repo = validated;
+    save_machine_to(path, &cfg)?;
+    Ok(cfg)
+}
+
+/// Validates and persists `max_swarms` (`1..=12`) in `machine.json` at `path`.
+pub fn set_max_swarms(path: &Path, n: u32) -> Result<MachineConfig, String> {
+    if !(1..=12).contains(&n) {
+        return Err(format!("max_swarms must be between 1 and 12 (got {n})"));
+    }
+    let mut cfg = load_machine_from(path);
+    cfg.max_swarms = n;
     save_machine_to(path, &cfg)?;
     Ok(cfg)
 }
@@ -466,12 +538,43 @@ mod tests {
 
         let root = temp_dir("state-repo");
         let cfg_path = root.join("machine.json");
-        for bad in ["", "   ", "-evil", "git@github.com:a/b bad", "a\nb"] {
+        for bad in [
+            "",
+            "   ",
+            "-evil",
+            "git@github.com:a/b bad",
+            "a\nb",
+            "ext::sh -c id",
+            "https://user:TOKEN@github.com/org/state.git",
+            "https://ghp_secret@github.com/org/state.git",
+            "ssh://git:pass@gitlab.example.com/org/state.git",
+            "git:pass@github.com:org/state.git",
+        ] {
             assert!(
                 set_state_repo(&cfg_path, Some(bad.into())).is_err(),
                 "expected rejection for {bad:?}"
             );
         }
+        assert_eq!(
+            redact_repo_url("https://user:SECRET@github.com/org/state.git"),
+            "https://github.com/org/state.git"
+        );
+        assert_eq!(
+            redact_repo_url("https://ghp_secret@github.com/org/state.git"),
+            "https://github.com/org/state.git"
+        );
+        assert_eq!(
+            redact_repo_url("ssh://git:secret@gitlab.example.com:2222/org/state.git"),
+            "ssh://gitlab.example.com:2222/org/state.git"
+        );
+        assert_eq!(
+            redact_repo_url("git@github.com:org/state.git"),
+            "git@github.com:org/state.git"
+        );
+        assert_eq!(
+            redact_repo_url("ssh://git@gitlab.example.com:2222/org/state.git"),
+            "ssh://git@gitlab.example.com:2222/org/state.git"
+        );
         let saved = set_state_repo(
             &cfg_path,
             Some("git@github.com:thanhnhoncntt/flightdeck-state.git".into()),
@@ -486,6 +589,12 @@ mod tests {
         let cleared = set_state_repo(&cfg_path, None).unwrap();
         assert!(cleared.state_repo.is_none());
         assert!(load_machine_from(&cfg_path).state_repo.is_none());
+
+        assert!(set_max_swarms(&cfg_path, 0).is_err());
+        assert!(set_max_swarms(&cfg_path, 13).is_err());
+        let bumped = set_max_swarms(&cfg_path, 4).unwrap();
+        assert_eq!(bumped.max_swarms, 4);
+        assert_eq!(load_machine_from(&cfg_path).max_swarms, 4);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

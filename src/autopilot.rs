@@ -108,8 +108,21 @@ impl HcDispatchExecutor {
             args.push(plan.machine.clone());
         }
         args.push("--".into());
+        let is_agy = plan.argv.first().map(String::as_str) == Some("agy");
         args.extend(plan.argv.iter().cloned());
+        if is_agy
+            && plan.skip_permissions
+            && !plan
+                .argv
+                .iter()
+                .any(|a| a == "--dangerously-skip-permissions")
+        {
+            args.push("--dangerously-skip-permissions".into());
+        }
         if !plan.prompt.trim().is_empty() {
+            if is_agy {
+                args.push("-i".into());
+            }
             args.push(plan.prompt.clone());
         }
         Ok(args)
@@ -201,28 +214,36 @@ fn needs_cross_review(col: &ColumnDef, card: &Card) -> bool {
     col.kind == ColumnKind::Active
         && col.diff_last_writer
         && !has_active_hold(card)
-        && card
-            .last_writer_model
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty())
         && !has_live_track(card)
+        && (card.started_at_ms.is_none()
+            || card
+                .last_writer_model
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty()))
 }
 
-fn needs_bounce_redispatch(manifest: &ProjectManifest, col: &ColumnDef, card: &Card) -> bool {
-    col.kind == ColumnKind::Active
-        && !col.diff_last_writer
-        && card.stale_evidence
-        && !has_active_hold(card)
-        && card.attempt_epoch < manifest.max_attempts.max(1)
-        && !has_live_track(card)
+fn needs_active_dispatch(manifest: &ProjectManifest, col: &ColumnDef, card: &Card) -> bool {
+    if col.kind != ColumnKind::Active
+        || col.diff_last_writer
+        || has_active_hold(card)
+        || has_live_track(card)
+    {
+        return false;
+    }
+    let max_attempts = manifest.max_attempts.max(1);
+    if card.stale_evidence {
+        card.attempt_epoch < max_attempts
+    } else {
+        card.started_at_ms.is_none() && card.attempt_epoch <= max_attempts
+    }
 }
 
 fn is_card_running(manifest: &ProjectManifest, col: &ColumnDef, card: &Card) -> bool {
     col.kind == ColumnKind::Active
         && !has_active_hold(card)
         && !needs_cross_review(col, card)
-        && !needs_bounce_redispatch(manifest, col, card)
+        && !needs_active_dispatch(manifest, col, card)
 }
 
 fn count_workspace_running(
@@ -417,16 +438,18 @@ pub fn plan_workspace_tick(
                 target_col: col,
                 is_review: true,
             }
-        } else if col.kind == ColumnKind::Active && !col.diff_last_writer && card.stale_evidence {
+        } else if col.kind == ColumnKind::Active && !col.diff_last_writer {
             if has_active_hold(card) {
-                skipped.push(SkippedReason {
-                    card_id: card.id.clone(),
-                    col: card.col.clone(),
-                    reason: "card is on hold".into(),
-                });
+                if card.stale_evidence || (card.started_at_ms.is_none() && !has_live_track(card)) {
+                    skipped.push(SkippedReason {
+                        card_id: card.id.clone(),
+                        col: card.col.clone(),
+                        reason: "card is on hold".into(),
+                    });
+                }
                 continue;
             }
-            if !needs_bounce_redispatch(manifest, col, card) {
+            if !needs_active_dispatch(manifest, col, card) {
                 continue;
             }
             Candidate {
@@ -477,6 +500,7 @@ pub fn plan_workspace_tick(
         }
 
         if manifest.isolation == IsolationMode::SharedTrunk
+            && !manifest.allow_parallel_scopes
             && let Some(conflict_scope) = card.scopes.iter().find(|s| {
                 let key = s.trim().to_ascii_lowercase();
                 running_scopes
@@ -521,8 +545,15 @@ pub fn plan_workspace_tick(
             .then_with(|| natural_card_key(&a.card.id).cmp(&natural_card_key(&b.card.id)))
     });
 
-    let mut slots_left = slot_budget
-        .unwrap_or_else(|| (machine_cfg.max_swarms as usize).saturating_sub(running_count));
+    let ws_cap = manifest
+        .autopilot_workers
+        .map(|w| w.clamp(1, 12) as usize)
+        .unwrap_or(machine_cfg.max_swarms as usize);
+    let ws_slots_left = ws_cap.saturating_sub(running_count);
+    let mut slots_left = match slot_budget {
+        Some(global_budget) => global_budget.min(ws_slots_left),
+        None => ws_slots_left,
+    };
     let mut batch_ddl_locked = !running_ddl_ids.is_empty();
     let mut batch_scopes: HashSet<String> = running_scopes.keys().cloned().collect();
     let mut dispatches = Vec::new();
@@ -545,6 +576,7 @@ pub fn plan_workspace_tick(
             continue;
         }
         if manifest.isolation == IsolationMode::SharedTrunk
+            && !manifest.allow_parallel_scopes
             && let Some(scope) = cand
                 .card
                 .scopes
@@ -657,6 +689,28 @@ impl BoardStore {
 
         for (id, root) in targets {
             let manifest = load_manifest(&root)?;
+            if let Some(target_m) = manifest
+                .autopilot_machine
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && target_m != machine_cfg.machine_id
+                && target_m != machine_cfg.hc_name
+            {
+                if ws_id.is_some() {
+                    plans.push(AutopilotPlan {
+                        workspace_id: manifest.id,
+                        autopilot_enabled: manifest.autopilot,
+                        running_count: 0,
+                        max_swarms: machine_cfg.max_swarms,
+                        heavy_locked: machine::is_heavy_locked(&machine_cfg),
+                        timeouts: Vec::new(),
+                        dispatches: Vec::new(),
+                        skipped: Vec::new(),
+                    });
+                }
+                continue;
+            }
             let board = load_board(&root)?;
             let cards = load_cards(&root);
             let overlaps = overlaps_map.get(&id).cloned().unwrap_or_default();
@@ -728,7 +782,7 @@ impl BoardStore {
                             }
                         }
                     };
-                    let (_card, run_plan) = match self.prepare_run_agent(
+                    let (_card, mut run_plan) = match self.prepare_run_agent(
                         &id,
                         &action.card_id,
                         &action.tool,
@@ -744,6 +798,7 @@ impl BoardStore {
                             continue;
                         }
                     };
+                    run_plan.skip_permissions = manifest.autopilot_skip_permissions;
                     match executor.spawn(&run_plan) {
                         Ok(terminal) => {
                             let track_label = if action.is_review {
@@ -858,10 +913,15 @@ mod tests {
             repos: vec![],
             max_attempts: 3,
             state_repo: None,
+            sync_enabled: false,
             autopilot: true,
             autopilot_tool: "agy".into(),
             autopilot_review_tool: "claude".into(),
             autopilot_timeout_mins: 25,
+            autopilot_machine: None,
+            autopilot_workers: None,
+            allow_parallel_scopes: false,
+            autopilot_skip_permissions: false,
             gh_repo: None,
             gh_label: None,
             id_prefix: Some("BL".into()),
@@ -1258,6 +1318,7 @@ mod tests {
                 machine: "mac-a".into(),
                 branch: None,
                 worktree: None,
+                skip_permissions: false,
             })
             .unwrap();
         assert!(!local_args.iter().any(|a| a == "--on"));
@@ -1272,6 +1333,7 @@ mod tests {
                 machine: "nhons-macbook-pro".into(),
                 branch: None,
                 worktree: None,
+                skip_permissions: false,
             })
             .unwrap();
         assert!(
@@ -1410,6 +1472,180 @@ mod tests {
                 .iter()
                 .any(|d| d.card_id == "A-2" && d.terminal.is_some())
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agy_cli_flags_unstarted_active_dispatch_machine_filter_and_parallel_workers() {
+        let executor = HcDispatchExecutor {
+            local_machine_id: "mac-pro".into(),
+            local_hc_name: "mac-pro".into(),
+        };
+        let agy_manual = RunPlan {
+            folder: "/tmp/shop".into(),
+            tab_name: "fd-1-agy".into(),
+            argv: vec!["agy".into()],
+            prompt: "Fix checkout".into(),
+            machine: "mac-pro".into(),
+            branch: None,
+            worktree: None,
+            skip_permissions: false,
+        };
+        let manual_args = executor.build_hc_args(&agy_manual).unwrap();
+        let m_dash = manual_args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(&manual_args[(m_dash + 1)..], &["agy", "-i", "Fix checkout"]);
+
+        let agy_auto = RunPlan {
+            skip_permissions: true,
+            ..agy_manual.clone()
+        };
+        let agy_args = executor.build_hc_args(&agy_auto).unwrap();
+        let dash_pos = agy_args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            &agy_args[(dash_pos + 1)..],
+            &[
+                "agy",
+                "--dangerously-skip-permissions",
+                "-i",
+                "Fix checkout"
+            ]
+        );
+
+        let claude_plan = RunPlan {
+            argv: vec!["claude".into()],
+            ..agy_manual
+        };
+        let claude_args = executor.build_hc_args(&claude_plan).unwrap();
+        let c_dash = claude_args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(&claude_args[(c_dash + 1)..], &["claude", "Fix checkout"]);
+
+        let mut manifest = base_manifest(IsolationMode::SharedTrunk);
+        manifest.autopilot_workers = Some(4);
+        manifest.allow_parallel_scopes = true;
+        manifest.autopilot_tool = "agy".into();
+        manifest.autopilot_review_tool = "claude".into();
+        let mut verify = col_def("verify", "Verify", ColumnKind::Active);
+        verify.diff_last_writer = true;
+        let board = BoardConfig {
+            columns: vec![
+                col_def("ready", "Ready", ColumnKind::Queue),
+                col_def("swarm", "Swarm", ColumnKind::Active),
+                verify,
+                col_def("done", "Done", ColumnKind::Done),
+            ],
+        };
+        let machine_cfg = MachineConfig {
+            machine_id: "nhons-macbook-pro".into(),
+            hc_name: "nhons-macbook-pro".into(),
+            max_swarms: 4,
+            ..Default::default()
+        };
+        let cards = vec![
+            Card {
+                id: "FD-1".into(),
+                title: "Unstarted active task 1".into(),
+                col: "swarm".into(),
+                scopes: vec!["apps/admin-shadcn".into()],
+                ..Card::default()
+            },
+            Card {
+                id: "FD-2".into(),
+                title: "Unstarted verify review task".into(),
+                col: "verify".into(),
+                last_writer_model: Some("Antigravity".into()),
+                scopes: vec!["apps/admin-shadcn".into()],
+                ..Card::default()
+            },
+            Card {
+                id: "FD-3".into(),
+                title: "Queued task 3".into(),
+                col: "ready".into(),
+                scopes: vec!["apps/admin-shadcn".into()],
+                ..Card::default()
+            },
+            Card {
+                id: "FD-4".into(),
+                title: "Queued task 4".into(),
+                col: "ready".into(),
+                scopes: vec!["apps/api".into()],
+                ..Card::default()
+            },
+            Card {
+                id: "FD-5".into(),
+                title: "Queued task 5 capped by workers".into(),
+                col: "ready".into(),
+                scopes: vec!["apps/web".into()],
+                ..Card::default()
+            },
+        ];
+
+        let plan = plan_workspace_tick(&manifest, &board, &cards, &[], &machine_cfg, 10_000, None);
+        assert_eq!(plan.running_count, 0);
+        assert_eq!(plan.dispatches.len(), 4);
+        assert!(
+            plan.dispatches
+                .iter()
+                .any(|d| d.card_id == "FD-1" && d.target_col == "swarm" && d.tool == "agy")
+        );
+        assert!(plan.dispatches.iter().any(|d| {
+            d.card_id == "FD-2" && d.target_col == "verify" && d.is_review && d.tool == "claude"
+        }));
+        assert!(
+            plan.skipped
+                .iter()
+                .any(|s| s.card_id == "FD-5" && s.reason.contains("max_swarms"))
+        );
+
+        let root = temp_dir("machine-filter");
+        let ws_dir = root.join("shop");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let store = BoardStore::new(
+            root.join("workspaces.json"),
+            root.join("machine.json"),
+            Arc::new(|| {}),
+        );
+        store
+            .save_machine(MachineConfig {
+                machine_id: "mac-local".into(),
+                hc_name: "mac-local".into(),
+                max_swarms: 4,
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .init_and_register(&ws_dir, "shared-trunk", Some("Shop"), Some("Personal"))
+            .unwrap();
+        store
+            .patch_project(
+                "shop",
+                ProjectPatch {
+                    autopilot: Some(true),
+                    autopilot_machine: Some(Some("nhons-macbook-pro".into())),
+                    ..Default::default()
+                },
+                false,
+                Actor::Human,
+            )
+            .unwrap();
+        store
+            .create_card(
+                "shop",
+                Some("FD-1"),
+                "Remote target task",
+                None,
+                vec![],
+                None,
+            )
+            .unwrap();
+
+        let mock = MockExecutor::new();
+        let skipped_all = store.autopilot_tick(None, false, &mock).unwrap();
+        assert!(skipped_all.is_empty());
+        assert!(mock.calls.lock().unwrap().is_empty());
+        let skipped_single = store.autopilot_tick(Some("shop"), false, &mock).unwrap();
+        assert_eq!(skipped_single.len(), 1);
+        assert!(skipped_single[0].dispatches.is_empty());
 
         let _ = std::fs::remove_dir_all(&root);
     }

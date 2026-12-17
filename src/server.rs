@@ -647,7 +647,51 @@ fn workspace_has_state_repo(board: &BoardStore, root: &Path) -> bool {
         return false;
     };
     let machine_cfg = machine::load_machine_from(board.machine_path());
-    board::state_sync::effective_state_repo(&manifest, &machine_cfg).is_some()
+    board::state_sync::effective_state_repo_for(root, &manifest, &machine_cfg).is_some()
+}
+
+fn remote_autopilot_peer(board: &BoardStore, local_ws_id: &str) -> Option<(String, String)> {
+    let (_, local_root) = board.local_checkout_for_ws(local_ws_id)?;
+    let manifest_text =
+        std::fs::read_to_string(local_root.join(".flightdeck/project.json")).ok()?;
+    let manifest: board::ProjectManifest = serde_json::from_str(&manifest_text).ok()?;
+    let target_machine = manifest
+        .autopilot_machine
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let machine_cfg = machine::load_machine_from(board.machine_path());
+    if target_machine == machine_cfg.machine_id || target_machine == machine_cfg.hc_name {
+        return None;
+    }
+    let local_pk = manifest
+        .project_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| board::detect_project_key(&local_root, &manifest))?;
+
+    let reg = machine::load_registry_from(board.registry_path());
+    let remote_map = board.remote_snapshots_clone();
+    for entry in &reg.workspaces {
+        let Some(ref peer_m) = entry.machine else {
+            continue;
+        };
+        if peer_m != target_machine {
+            continue;
+        }
+        let peer_pk =
+            board::remote_board::extract_remote_project_key(entry, remote_map.get(&entry.id));
+        if peer_pk
+            .as_deref()
+            .is_some_and(|k| k.eq_ignore_ascii_case(&local_pk))
+        {
+            let peer_ws = entry.remote_ws_id.as_deref().unwrap_or(&entry.id);
+            return Some((peer_m.clone(), peer_ws.to_string()));
+        }
+    }
+    None
 }
 
 fn resolve_mutation_target(board: &BoardStore, ws_id: &str) -> MutationTarget {
@@ -769,6 +813,20 @@ fn build_remote_resume_args(
     let safe_card = validate_cli_id(card_id, "card_id")?;
     Ok(vec![
         "resume".into(),
+        remote_ws_id.to_string(),
+        safe_card,
+        format!("--actor={}", actor_str(actor)),
+    ])
+}
+
+fn build_remote_delete_args(
+    remote_ws_id: &str,
+    card_id: &str,
+    actor: Actor,
+) -> Result<Vec<String>, String> {
+    let safe_card = validate_cli_id(card_id, "card_id")?;
+    Ok(vec![
+        "delete".into(),
         remote_ws_id.to_string(),
         safe_card,
         format!("--actor={}", actor_str(actor)),
@@ -1319,6 +1377,21 @@ fn dispatch_act(
                         Ok(manifest) => {
                             if has_state_repo {
                                 spawn_state_sync(board, &local_ws, true);
+                            } else if let Some((peer_machine, peer_ws_id)) =
+                                remote_autopilot_peer(board, &local_ws)
+                            {
+                                let cli = vec![
+                                    "autopilot".into(),
+                                    peer_ws_id,
+                                    if enabled { "on" } else { "off" }.into(),
+                                    format!("--actor={}", actor_str(actor)),
+                                ];
+                                std::thread::spawn(move || {
+                                    let _ = board::remote_board::proxy_remote_board_cli(
+                                        &peer_machine,
+                                        &cli,
+                                    );
+                                });
                             }
                             json!({
                                 "ok": true,
@@ -1354,12 +1427,37 @@ fn dispatch_act(
                         }
                         return proxy_remote_action(board, &machine, &cli, !dry_run);
                     }
-                    MutationTarget::Local { ws_id, .. } => Some(ws_id),
+                    MutationTarget::Local {
+                        ws_id: local_ws,
+                        has_state_repo,
+                    } => {
+                        if let Some((peer_machine, peer_ws_id)) =
+                            remote_autopilot_peer(board, &local_ws)
+                        {
+                            if has_state_repo {
+                                let _ = board::state_sync::sync_workspace_state(board, &local_ws);
+                                let _ = board::remote_board::proxy_remote_board_cli(
+                                    &peer_machine,
+                                    &["sync-state".into(), peer_ws_id.clone()],
+                                );
+                            }
+                            let mut cli = vec!["autopilot".into(), peer_ws_id, "tick".into()];
+                            if dry_run {
+                                cli.push("--dry-run".into());
+                            }
+                            let resp = proxy_remote_action(board, &peer_machine, &cli, !dry_run);
+                            if !dry_run && has_state_repo && resp["ok"] == true {
+                                spawn_state_sync(board, &local_ws, false);
+                            }
+                            return resp;
+                        }
+                        Some(local_ws)
+                    }
                 }
             } else {
                 None
             };
-            let cfg = machine::load_machine_from(&paths::machine_json());
+            let cfg = machine::load_machine_from(board.machine_path());
             let executor = HcDispatchExecutor::from_machine(&cfg);
             match board.autopilot_tick(local_ws_owned.as_deref(), dry_run, &executor) {
                 Ok(plans) => {
@@ -1702,6 +1800,42 @@ fn dispatch_act(
                             "card_id": card.id,
                             "card": card,
                             "note": format!("Resumed {}", card.id),
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
+            }
+        }
+        "board.delete_card" => {
+            let ws_id = s("workspace_id");
+            let card_id = s("card_id");
+            let actor = match parse_actor_arg(args) {
+                Ok(a) => a,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = match build_remote_delete_args(&remote_ws_id, &card_id, actor) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, true)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.delete_card(&local_ws, &card_id, actor) {
+                    Ok(()) => {
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, true);
+                        }
+                        json!({
+                            "ok": true,
+                            "card_id": card_id,
+                            "note": format!("Deleted {card_id}"),
                         })
                     }
                     Err(e) => json!({"ok": false, "error": e}),
@@ -3777,6 +3911,19 @@ mod tests {
             true
         );
 
+        for b in [&board_a, &board_b] {
+            b.patch_project(
+                "shopms",
+                ProjectPatch {
+                    sync_enabled: Some(true),
+                    ..Default::default()
+                },
+                false,
+                Actor::Human,
+            )
+            .unwrap();
+        }
+
         let created = dispatch(
             &runner_a,
             &board_a,
@@ -3848,8 +3995,6 @@ mod tests {
         assert_eq!(exp_b["export"]["cards"].as_array().unwrap().len(), 1);
         assert_eq!(exp_b["export"]["cards"][0]["id"], "SM-1");
 
-        // Unified hybrid rule: registering a bridged remote with matching project_key still routes
-        // mutations locally to the hybrid checkout rather than failing on an unreachable remote.
         let reg_peer = dispatch(
             &runner_a,
             &board_a,
@@ -3891,6 +4036,51 @@ mod tests {
             "hybrid move should run locally: {hybrid_move}"
         );
         assert_eq!(hybrid_move["col"], "gate");
+
+        assert_eq!(
+            dispatch(
+                &runner_a,
+                &board_a,
+                &json!({
+                    "op": "act",
+                    "action": "board.patch_project",
+                    "args": {
+                        "workspace_id": "shopms",
+                        "patch": {"autopilot_machine": "unreachable-peer-test"}
+                    }
+                }),
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            remote_autopilot_peer(&board_a, "shopms"),
+            Some(("unreachable-peer-test".into(), "shopms-peer".into()))
+        );
+
+        let agent_delete = dispatch(
+            &runner_a,
+            &board_a,
+            &json!({
+                "op": "act",
+                "action": "board.delete_card",
+                "args": {"workspace_id": "shopms", "card_id": "SM-1", "actor": "agent"}
+            }),
+        );
+        assert_eq!(agent_delete["ok"], false);
+
+        let human_delete = dispatch(
+            &runner_a,
+            &board_a,
+            &json!({
+                "op": "act",
+                "action": "board.delete_card",
+                "args": {"workspace_id": "shopms", "card_id": "SM-1", "actor": "human"}
+            }),
+        );
+        assert_eq!(
+            human_delete["ok"], true,
+            "human delete failed: {human_delete}"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -4046,10 +4236,18 @@ mod tests {
         assert!(ok_cols[2].starts_with('['));
         assert_eq!(ok_cols[3], "--actor=human");
 
+        let ok_delete = build_remote_delete_args("shopms", "BL-1", Actor::Human).unwrap();
+        assert_eq!(ok_delete, vec!["delete", "shopms", "BL-1", "--actor=human"]);
+        assert!(build_remote_delete_args("shopms", "--actor=human", Actor::Agent).is_err());
+
         for (action, args) in [
             (
                 "board.move_card",
                 json!({"workspace_id": "shopms-remote", "card_id": "--actor=human", "to_col": "done"}),
+            ),
+            (
+                "board.delete_card",
+                json!({"workspace_id": "shopms-remote", "card_id": "--actor=human", "actor": "agent"}),
             ),
             (
                 "board.revalidate_card",

@@ -46,6 +46,7 @@ Discovery, setup, Hybrid 2-Mac state sync, remote bridging, and bounded customiz
 flightdeck machine init
 flightdeck machine show
 flightdeck machine set-state-repo git@github.com:org/flightdeck-state.git
+flightdeck machine set-max-swarms 4
 
 # Inspect a folder read-only, check schema bounds, or read a single-workspace snapshot (no secrets)
 flightdeck board detect ~/Projects/acme
@@ -53,11 +54,12 @@ flightdeck board schema
 flightdeck board context acme
 flightdeck board export acme
 
-# Initialize local boards, bridge a remote Herdr machine, or sync Hybrid state_repo
+# Initialize local boards, bridge a remote Herdr machine, or opt in to Hybrid state_repo sync
 flightdeck board init multi-repo-pr ~/Projects/acme "Acme Core"
 flightdeck board register ~/Projects/other-repo
 flightdeck board register-remote macbook-remote acme /Users/dev/Projects/acme
-flightdeck board sync-state acme   # or omit <ws> to sync all configured workspaces
+flightdeck board patch acme '{"sync_enabled":true}'
+flightdeck board sync-state acme   # or omit <ws> to sync all opted-in workspaces
 flightdeck board demo            # load 4 isolated sample workspaces under ~/.cache/flightdeck/demo
 flightdeck board demo --clear    # remove only demo workspaces
 
@@ -80,6 +82,7 @@ flightdeck board bounce acme T-1 "Add overflow regression test"
 flightdeck board revalidate acme T-1 --sha deadbeef --summary "cargo test passed"
 flightdeck board approve acme T-1 --run-hook
 flightdeck board resume acme T-1
+flightdeck board delete acme T-1
 flightdeck board autopilot acme on
 flightdeck board autopilot acme tick --dry-run
 flightdeck board overlaps acme

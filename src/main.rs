@@ -59,6 +59,8 @@ const USAGE: &str = "flightdeck: lightweight Herdr App companion (Multi-Project 
                                                     clear stale evidence with a commit SHA and/or passing checks
     flightdeck board resume <ws-id> <card-id> [--actor human|agent]
                                                     clear hold_reason on a card (human-only)
+    flightdeck board delete <ws-id> <card-id> [--actor human|agent]
+                                                    delete a card and record a sync tombstone (human-only)
     flightdeck board autopilot <ws-id> on|off|tick [--dry-run] [--actor human|agent]
                                                     enable/pause autopilot (human-only to enable) or run one tick
     flightdeck board sync-gh <ws-id> [--dry-run]    sync open GitHub issues into the workspace board
@@ -76,6 +78,7 @@ const USAGE: &str = "flightdeck: lightweight Herdr App companion (Multi-Project 
     flightdeck machine show                         print host-local machine.json configuration
     flightdeck machine init                         initialize ~/.config/flightdeck/machine.json
     flightdeck machine set-state-repo <url|--clear> configure or clear the default private git state_repo
+    flightdeck machine set-max-swarms <1..=12>      set machine-wide concurrent autopilot worker limit
     flightdeck routines list                        list configured routines and recent runs
     flightdeck routines run <slug>                  trigger a routine immediately
     flightdeck routines stop <slug> <run-id>        stop a running or waiting routine
@@ -589,6 +592,16 @@ fn parse_set_state_repo_arg(args: &[String]) -> Result<Option<String>, String> {
     } else {
         Ok(Some(raw.to_string()))
     }
+}
+
+fn parse_set_max_swarms_arg(args: &[String]) -> Result<u32, String> {
+    if args.len() != 1 {
+        return Err("usage: flightdeck machine set-max-swarms <1..=12>".into());
+    }
+    args[0]
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("invalid max_swarms {:?} (expected integer 1..=12)", args[0]))
 }
 
 fn resolve_profile<'a>(
@@ -1324,6 +1337,36 @@ fn cmd_board(args: &[String]) {
                 Err(e) => fail(&e),
             }
         }
+        Some("delete") => {
+            let (actor, pos) =
+                extract_actor_flags(&args[1..], std::env::var_os("HC_TERMINAL_ID").is_some())
+                    .unwrap_or_else(|e| fail(&e));
+            if pos.len() != 2 {
+                fail("usage: flightdeck board delete <ws-id> <card-id> [--actor human|agent]");
+            }
+            let (ws_id, card_id) = (&pos[0], &pos[1]);
+            let req = json!({
+                "op": "act",
+                "action": "board.delete_card",
+                "args": {
+                    "workspace_id": ws_id,
+                    "card_id": card_id,
+                    "actor": actor_str(actor),
+                },
+            });
+            if let Ok(v) = server::request_unix(&req) {
+                finish_hub_reply(v);
+                return;
+            }
+            match local_board_store().delete_card(ws_id, card_id, actor) {
+                Ok(()) => print_pretty(&json!({
+                    "ok": true,
+                    "card_id": card_id,
+                    "note": format!("Deleted {card_id}"),
+                })),
+                Err(e) => fail(&e),
+            }
+        }
         Some("autopilot") => {
             let (actor, rest) =
                 extract_actor_flags(&args[1..], std::env::var_os("HC_TERMINAL_ID").is_some())
@@ -1630,6 +1673,20 @@ fn cmd_machine(args: &[String]) {
                 Err(e) => fail(&e),
             }
         }
+        Some("set-max-swarms") => {
+            let n = parse_set_max_swarms_arg(&args[1..]).unwrap_or_else(|e| fail(&e));
+            match machine::set_max_swarms(&paths::machine_json(), n) {
+                Ok(cfg) => {
+                    let _ = server::request_unix(&json!({
+                        "op": "act",
+                        "action": "board.save_machine",
+                        "args": {"machine": &cfg},
+                    }));
+                    print_pretty(&cfg);
+                }
+                Err(e) => fail(&e),
+            }
+        }
         _ => fail(USAGE),
     }
 }
@@ -1854,6 +1911,10 @@ mod tests {
         );
         assert!(parse_set_state_repo_arg(&vec_s(&[])).is_err());
         assert!(parse_set_state_repo_arg(&vec_s(&["--unknown"])).is_err());
+
+        assert_eq!(parse_set_max_swarms_arg(&vec_s(&["4"])).unwrap(), 4);
+        assert!(parse_set_max_swarms_arg(&vec_s(&[])).is_err());
+        assert!(parse_set_max_swarms_arg(&vec_s(&["abc"])).is_err());
     }
 
     #[test]
@@ -1870,7 +1931,10 @@ mod tests {
             "board context",
             "board export",
             "board sync-state",
+            "board delete",
             "machine set-state-repo",
+            "machine set-max-swarms",
+            "sync_enabled",
             "board batch",
             "board report",
             "board autopilot",

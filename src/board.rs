@@ -190,6 +190,13 @@ where
     Ok(Some(Option::<String>::deserialize(de)?))
 }
 
+fn deserialize_opt_opt_u32<'de, D>(de: D) -> Result<Option<Option<u32>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Some(Option::<u32>::deserialize(de)?))
+}
+
 /// Caller identity used to enforce human-only gate boundaries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -268,10 +275,17 @@ pub struct ProjectPatch {
     pub max_attempts: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_opt_opt_string")]
     pub state_repo: Option<Option<String>>,
+    pub sync_enabled: Option<bool>,
     pub autopilot: Option<bool>,
     pub autopilot_tool: Option<String>,
     pub autopilot_review_tool: Option<String>,
     pub autopilot_timeout_mins: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_opt_opt_string")]
+    pub autopilot_machine: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_opt_u32")]
+    pub autopilot_workers: Option<Option<u32>>,
+    pub allow_parallel_scopes: Option<bool>,
+    pub autopilot_skip_permissions: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_opt_opt_string")]
     pub gh_repo: Option<Option<String>>,
     #[serde(default, deserialize_with = "deserialize_opt_opt_string")]
@@ -330,6 +344,8 @@ pub struct RunPlan {
     pub machine: String,
     pub branch: Option<String>,
     pub worktree: Option<String>,
+    #[serde(default)]
+    pub skip_permissions: bool,
 }
 
 /// One machine checkout participating in a unified multi-machine workspace view.
@@ -418,6 +434,8 @@ pub struct ProjectManifest {
     #[serde(default)]
     pub state_repo: Option<String>,
     #[serde(default)]
+    pub sync_enabled: bool,
+    #[serde(default)]
     pub autopilot: bool,
     #[serde(default = "default_autopilot_tool")]
     pub autopilot_tool: String,
@@ -425,6 +443,14 @@ pub struct ProjectManifest {
     pub autopilot_review_tool: String,
     #[serde(default = "default_timeout_mins")]
     pub autopilot_timeout_mins: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autopilot_machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autopilot_workers: Option<u32>,
+    #[serde(default)]
+    pub allow_parallel_scopes: bool,
+    #[serde(default)]
+    pub autopilot_skip_permissions: bool,
     #[serde(default)]
     pub gh_repo: Option<String>,
     #[serde(default)]
@@ -1025,6 +1051,7 @@ pub fn init_workspace(
             .map_err(|e| format!("invalid {}: {e}", project_path.display()))?
     } else {
         write_typed_json(&project_path, &manifest)?;
+        ensure_git_info_exclude(&dir);
         manifest
     };
 
@@ -1094,10 +1121,15 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 }],
                 max_attempts: default_max_attempts(),
                 state_repo: None,
+                sync_enabled: false,
                 autopilot: false,
                 autopilot_tool: default_autopilot_tool(),
                 autopilot_review_tool: default_review_tool(),
                 autopilot_timeout_mins: default_timeout_mins(),
+                autopilot_machine: None,
+                autopilot_workers: None,
+                allow_parallel_scopes: false,
+                autopilot_skip_permissions: false,
                 gh_repo: None,
                 gh_label: None,
                 id_prefix: None,
@@ -1155,10 +1187,15 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 }],
                 max_attempts: default_max_attempts(),
                 state_repo: None,
+                sync_enabled: false,
                 autopilot: false,
                 autopilot_tool: default_autopilot_tool(),
                 autopilot_review_tool: default_review_tool(),
                 autopilot_timeout_mins: default_timeout_mins(),
+                autopilot_machine: None,
+                autopilot_workers: None,
+                allow_parallel_scopes: false,
+                autopilot_skip_permissions: false,
                 gh_repo: None,
                 gh_label: None,
                 id_prefix: None,
@@ -1221,10 +1258,15 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 }],
                 max_attempts: default_max_attempts(),
                 state_repo: None,
+                sync_enabled: false,
                 autopilot: false,
                 autopilot_tool: default_autopilot_tool(),
                 autopilot_review_tool: default_review_tool(),
                 autopilot_timeout_mins: default_timeout_mins(),
+                autopilot_machine: None,
+                autopilot_workers: None,
+                allow_parallel_scopes: false,
+                autopilot_skip_permissions: false,
                 gh_repo: None,
                 gh_label: None,
                 id_prefix: None,
@@ -1281,10 +1323,15 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 }],
                 max_attempts: default_max_attempts(),
                 state_repo: None,
+                sync_enabled: false,
                 autopilot: false,
                 autopilot_tool: default_autopilot_tool(),
                 autopilot_review_tool: default_review_tool(),
                 autopilot_timeout_mins: default_timeout_mins(),
+                autopilot_machine: None,
+                autopilot_workers: None,
+                allow_parallel_scopes: false,
+                autopilot_skip_permissions: false,
                 gh_repo: None,
                 gh_label: None,
                 id_prefix: None,
@@ -1326,10 +1373,15 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 }],
                 max_attempts: default_max_attempts(),
                 state_repo: None,
+                sync_enabled: false,
                 autopilot: false,
                 autopilot_tool: default_autopilot_tool(),
                 autopilot_review_tool: default_review_tool(),
                 autopilot_timeout_mins: default_timeout_mins(),
+                autopilot_machine: None,
+                autopilot_workers: None,
+                allow_parallel_scopes: false,
+                autopilot_skip_permissions: false,
                 gh_repo: None,
                 gh_label: None,
                 id_prefix: None,
@@ -2434,6 +2486,26 @@ impl BoardStore {
         Ok(card)
     }
 
+    /// Deletes a card file from `.flightdeck/tasks/` and writes a durable tombstone to
+    /// `.flightdeck/tombstones.json` so state sync propagates the deletion (human-only).
+    pub fn delete_card(&self, ws_id: &str, card_id: &str, actor: Actor) -> Result<(), String> {
+        if actor == Actor::Agent {
+            return Err(
+                "deleting a card requires human approval; agents cannot delete cards".into(),
+            );
+        }
+        {
+            let _lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let root = self.resolve_workspace_root(ws_id)?;
+            let (card, path) = load_card_with_path(&root, card_id)?;
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("failed to delete {}: {e}", path.display()))?;
+            state_sync::record_local_tombstone(&root, &card.id, paths::now_ms())?;
+        }
+        self.refresh_and_bump();
+        Ok(())
+    }
+
     /// Clears `hold_reason` on a card and appends a `"Resumed"` step (human-only).
     pub fn resume_card(&self, ws_id: &str, card_id: &str, actor: Actor) -> Result<Card, String> {
         if actor == Actor::Agent {
@@ -2571,24 +2643,32 @@ impl BoardStore {
                 manifest.max_attempts = max_attempts;
             }
             if let Some(state_repo) = patch.state_repo {
+                if actor == Actor::Agent {
+                    return Err(
+                        "agents cannot modify state_repo; changing state sync repo requires human approval"
+                            .into(),
+                    );
+                }
                 manifest.state_repo = match state_repo {
                     Some(raw) => {
                         let trimmed = raw.trim();
                         if trimmed.is_empty() {
                             None
                         } else {
-                            if trimmed.starts_with('-')
-                                || trimmed
-                                    .chars()
-                                    .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
-                            {
-                                return Err(format!("invalid state_repo {raw:?}"));
-                            }
-                            Some(trimmed.to_string())
+                            Some(machine::validate_state_repo_url(trimmed)?)
                         }
                     }
                     None => None,
                 };
+            }
+            if let Some(enabled) = patch.sync_enabled {
+                if actor == Actor::Agent && enabled {
+                    return Err(
+                        "agents cannot enable sync_enabled; enabling state sync requires human approval"
+                            .into(),
+                    );
+                }
+                manifest.sync_enabled = enabled;
             }
             if let Some(enabled) = patch.autopilot {
                 if actor == Actor::Agent && enabled {
@@ -2614,6 +2694,62 @@ impl BoardStore {
                     ));
                 }
                 manifest.autopilot_timeout_mins = mins;
+            }
+            if let Some(machine_opt) = patch.autopilot_machine {
+                if actor == Actor::Agent {
+                    return Err(
+                        "agents cannot modify autopilot_machine; changing autopilot target machine requires human approval"
+                            .into(),
+                    );
+                }
+                manifest.autopilot_machine = match machine_opt {
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(machine::validate_machine_name(trimmed)?)
+                        }
+                    }
+                    None => None,
+                };
+            }
+            if let Some(workers_opt) = patch.autopilot_workers {
+                if actor == Actor::Agent {
+                    return Err(
+                        "agents cannot modify autopilot_workers; changing autopilot worker cap requires human approval"
+                            .into(),
+                    );
+                }
+                manifest.autopilot_workers = match workers_opt {
+                    Some(n) => {
+                        if !(1..=12).contains(&n) {
+                            return Err(format!(
+                                "autopilot_workers must be between 1 and 12 (got {n})"
+                            ));
+                        }
+                        Some(n)
+                    }
+                    None => None,
+                };
+            }
+            if let Some(parallel) = patch.allow_parallel_scopes {
+                if actor == Actor::Agent {
+                    return Err(
+                        "agents cannot modify allow_parallel_scopes; changing trunk scope concurrency requires human approval"
+                            .into(),
+                    );
+                }
+                manifest.allow_parallel_scopes = parallel;
+            }
+            if let Some(skip_perms) = patch.autopilot_skip_permissions {
+                if actor == Actor::Agent {
+                    return Err(
+                        "agents cannot modify autopilot_skip_permissions; skipping agent permissions requires human approval"
+                            .into(),
+                    );
+                }
+                manifest.autopilot_skip_permissions = skip_perms;
             }
             if let Some(gh_repo) = patch.gh_repo {
                 if actor == Actor::Agent {
@@ -2787,11 +2923,16 @@ impl BoardStore {
                 "scopes": manifest.scopes,
                 "repos": manifest.repos,
                 "max_attempts": manifest.max_attempts,
-                "state_repo": manifest.state_repo,
+                "state_repo": manifest.state_repo.as_deref().map(machine::redact_repo_url),
+                "sync_enabled": manifest.sync_enabled,
                 "autopilot": manifest.autopilot,
                 "autopilot_tool": manifest.autopilot_tool,
                 "autopilot_review_tool": manifest.autopilot_review_tool,
                 "autopilot_timeout_mins": manifest.autopilot_timeout_mins,
+                "autopilot_machine": manifest.autopilot_machine,
+                "autopilot_workers": manifest.autopilot_workers,
+                "allow_parallel_scopes": manifest.allow_parallel_scopes,
+                "autopilot_skip_permissions": manifest.autopilot_skip_permissions,
                 "gh_repo": manifest.gh_repo,
                 "gh_label": manifest.gh_label,
                 "id_prefix": manifest.id_prefix,
@@ -2917,11 +3058,16 @@ impl BoardStore {
                 "scopes": manifest.scopes,
                 "repos": manifest.repos,
                 "max_attempts": manifest.max_attempts,
-                "state_repo": manifest.state_repo,
+                "state_repo": manifest.state_repo.as_deref().map(machine::redact_repo_url),
+                "sync_enabled": manifest.sync_enabled,
                 "autopilot": manifest.autopilot,
                 "autopilot_tool": manifest.autopilot_tool,
                 "autopilot_review_tool": manifest.autopilot_review_tool,
                 "autopilot_timeout_mins": manifest.autopilot_timeout_mins,
+                "autopilot_machine": manifest.autopilot_machine,
+                "autopilot_workers": manifest.autopilot_workers,
+                "allow_parallel_scopes": manifest.allow_parallel_scopes,
+                "autopilot_skip_permissions": manifest.autopilot_skip_permissions,
                 "gh_repo": manifest.gh_repo,
                 "gh_label": manifest.gh_label,
                 "id_prefix": manifest.id_prefix,
@@ -3169,6 +3315,7 @@ impl BoardStore {
                 machine: target_machine,
                 branch,
                 worktree,
+                skip_permissions: false,
             };
             (card, plan)
         };
@@ -3307,6 +3454,12 @@ impl BoardStore {
         let mut machine_val = serde_json::to_value(&machine_cfg).unwrap_or_else(|_| json!({}));
         if let Some(obj) = machine_val.as_object_mut() {
             obj.insert("heavy_locked".into(), json!(heavy_locked));
+            if let Some(raw_repo) = machine_cfg.state_repo.as_deref() {
+                obj.insert(
+                    "state_repo".into(),
+                    json!(machine::redact_repo_url(raw_repo)),
+                );
+            }
         }
 
         let local_machine_name = if machine_cfg.hc_name.trim().is_empty() {
@@ -3527,13 +3680,15 @@ impl BoardStore {
                     .filter(|s| !s.is_empty())
                     .map(|s| normalize_git_remote_key(s).unwrap_or_else(|| s.to_ascii_lowercase()))
             });
-            let effective_repo = state_sync::effective_state_repo(&manifest, &machine_cfg);
+            let effective_repo =
+                state_sync::effective_state_repo_for(&root, &manifest, &machine_cfg);
+            let redacted_effective = effective_repo.as_deref().map(machine::redact_repo_url);
             let sync_state = sync_states_map
                 .get(&manifest.id)
-                .filter(|cached| cached.repo == effective_repo)
+                .filter(|cached| cached.repo == redacted_effective)
                 .cloned()
                 .unwrap_or_else(|| SyncStateInfo {
-                    repo: effective_repo.clone(),
+                    repo: redacted_effective.clone(),
                     last_sync_ms: None,
                     status: "idle".into(),
                     error: None,
@@ -3559,11 +3714,16 @@ impl BoardStore {
                 "scopes": manifest.scopes,
                 "repos": manifest.repos,
                 "max_attempts": manifest.max_attempts,
-                "state_repo": manifest.state_repo,
+                "state_repo": manifest.state_repo.as_deref().map(machine::redact_repo_url),
+                "sync_enabled": manifest.sync_enabled,
                 "autopilot": manifest.autopilot,
                 "autopilot_tool": manifest.autopilot_tool,
                 "autopilot_review_tool": manifest.autopilot_review_tool,
                 "autopilot_timeout_mins": manifest.autopilot_timeout_mins,
+                "autopilot_machine": manifest.autopilot_machine,
+                "autopilot_workers": manifest.autopilot_workers,
+                "allow_parallel_scopes": manifest.allow_parallel_scopes,
+                "autopilot_skip_permissions": manifest.autopilot_skip_permissions,
                 "gh_repo": manifest.gh_repo,
                 "gh_label": manifest.gh_label,
                 "id_prefix": manifest.id_prefix,
@@ -4687,6 +4847,27 @@ fn ensure_flightdeck_gitignore(fd_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_git_info_exclude(root: &Path) {
+    let info_dir = root.join(".git/info");
+    if !info_dir.is_dir() {
+        return;
+    }
+    let exclude_path = info_dir.join("exclude");
+    let existing = std::fs::read_to_string(&exclude_path).unwrap_or_default();
+    if existing.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == ".flightdeck/" || trimmed == ".flightdeck"
+    }) {
+        return;
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(".flightdeck/\n");
+    let _ = paths::write_atomic(&exclude_path, updated.as_bytes());
+}
+
 fn is_valid_commit_sha(sha: &str) -> bool {
     board_ops::is_safe_git_ref(sha)
         && (4..=64).contains(&sha.len())
@@ -4901,6 +5082,12 @@ fn build_agent_prompt(manifest: &ProjectManifest, col: &ColumnDef, card: &Card) 
         for item in &card.brief {
             lines.push(format!("- {item}"));
         }
+    }
+    if manifest.isolation == IsolationMode::SharedTrunk && manifest.allow_parallel_scopes {
+        lines.push(
+            "Shared-trunk parallel lock: NEVER run `git add -A`. Commit ONLY your card's leased paths via `flightdeck board commit-trunk <repo-dir> \"<message>\" <path1> [path2...]`."
+                .into(),
+        );
     }
     lines.push(format!(
         "Flightdeck CLI: use `flightdeck board context {}` to inspect this workspace (human gates require human approval).",
@@ -6951,7 +7138,7 @@ mod tests {
         let git_add_out = std::process::Command::new("git")
             .arg("-C")
             .arg(&git_ws)
-            .args(["add", ".flightdeck"])
+            .args(["add", "-A"])
             .output()
             .unwrap();
         assert!(git_add_out.status.success());
@@ -6967,6 +7154,10 @@ mod tests {
             .output()
             .unwrap();
         let staged_list = String::from_utf8_lossy(&staged.stdout);
+        assert!(
+            !staged_list.contains(".flightdeck/"),
+            "staged: {staged_list}"
+        );
         assert!(!staged_list.contains("worktrees/"), "staged: {staged_list}");
 
         let linked = store
@@ -7009,6 +7200,7 @@ mod tests {
             .prepare_run_agent("gitws", "G-1", "agy", Some("remote-mac"))
             .unwrap();
         assert_eq!(remote_plan.argv, vec!["agy"]);
+        assert!(!remote_plan.skip_permissions);
         assert_eq!(remote_plan.machine, "remote-mac");
         assert!(remote_plan.worktree.is_none());
 
@@ -7941,6 +8133,55 @@ mod tests {
         assert_eq!(peer_plan.folder, "/Users/n/Projects/shopms");
         assert!(peer_plan.worktree.is_none());
         assert!(!osshop_dir.join(".flightdeck/worktrees/FD-1").exists());
+
+        let exclude_text =
+            std::fs::read_to_string(osshop_dir.join(".git/info/exclude")).unwrap_or_default();
+        assert!(
+            exclude_text.lines().any(|l| l.trim() == ".flightdeck/"),
+            "new init_workspace must add .flightdeck/ to .git/info/exclude"
+        );
+
+        assert!(
+            store
+                .patch_project(
+                    "osshop",
+                    ProjectPatch {
+                        sync_enabled: Some(true),
+                        ..Default::default()
+                    },
+                    false,
+                    Actor::Agent,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .patch_project(
+                    "osshop",
+                    ProjectPatch {
+                        autopilot_workers: Some(Some(0)),
+                        ..Default::default()
+                    },
+                    false,
+                    Actor::Human,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .patch_project(
+                    "osshop",
+                    ProjectPatch {
+                        autopilot_workers: Some(Some(4)),
+                        autopilot_machine: Some(Some("nhons-macbook-pro".into())),
+                        allow_parallel_scopes: Some(true),
+                        ..Default::default()
+                    },
+                    false,
+                    Actor::Human,
+                )
+                .is_ok()
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

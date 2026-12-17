@@ -1,5 +1,5 @@
 import { div, image } from "gpui-kit";
-import { h_flex, v_flex, Input, InputState, Textarea, TextareaState, Popover } from "gpui-base";
+import { h_flex, v_flex, Input, InputState, Textarea, TextareaState, Popover, ScrollHandle } from "gpui-base";
 import { spaces, agents, terminals, machines, run, exec, home, pickFolder, checking } from "herdr";
 import {
   tokens,
@@ -28,7 +28,7 @@ import {
   workspaceColor,
   workspaceMatchesSpace,
   dedupeLocalSpaces,
-  resolveRunFolder,
+  planRunTarget,
   resolveActiveCardAgent,
   findUnlinkedLiveSessions,
   buildNeedsQueue,
@@ -43,9 +43,9 @@ import {
   hasPoSummary,
   formatCardPresentation,
   checkoutMachines,
-  formatCheckoutSummary,
   wsSyncBadge,
   parsePlanLinesToBatch,
+  compactScope,
   resolveScreenshotPath,
 } from "./store.js";
 
@@ -192,6 +192,11 @@ export default class BoardView {
     this.viewMode = "board";
     this.stageFilter = null;
     this.liveCtx = { spaces: [], explicit: new Set() };
+    this.lanesScroll = null;
+    try {
+      this.lanesScroll = ScrollHandle.new();
+    } catch {}
+    this.revealSelected = Boolean(this.selectedCard);
     this.stagePickerOpen = false;
     this.showAllActivity = new Set();
     this.expandedSteps = new Set();
@@ -261,6 +266,10 @@ export default class BoardView {
 
   close() {
     this.sub?.stop();
+    try {
+      this.lanesScroll?.release();
+    } catch {}
+    this.lanesScroll = null;
   }
 
   consumeJump() {
@@ -286,6 +295,7 @@ export default class BoardView {
     if (jump.workspaceId && jump.cardId) {
       this.selectedCard = { wsId: jump.workspaceId, cardId: jump.cardId };
       this.stagePickerOpen = false;
+      this.revealSelected = true;
       this.bounceForKey = jump.bounce ? cardKey(jump.workspaceId, jump.cardId) : null;
     }
     this.selectedScope = "all";
@@ -572,10 +582,13 @@ export default class BoardView {
 
   startGrillMeSession(ws, cx) {
     if (!ws?.id) return;
-    const allSpaces = spaces() ?? [];
-    const isRemote = Boolean(ws.remote_machine);
-    const matchedSpace = allSpaces.find(
-      (sp) => (isRemote ? spaceMachine(sp) === ws.remote_machine : !spaceMachine(sp)) && workspaceMatchesSpace(ws, sp),
+    const localMachineId = this.data?.machine?.machine_id ?? null;
+    const hasLocalCheckout = checkoutMachines(ws).some((m) => m.local);
+    const target = planRunTarget(
+      { machine: ws.remote_machine && !hasLocalCheckout ? ws.remote_machine : null, folder: null },
+      ws,
+      spaces() ?? [],
+      localMachineId,
     );
     const scopesHint = (ws.scopes ?? []).length ? ` Available scopes: ${ws.scopes.join(", ")}.` : "";
     const draft = this.planBatchInput.value().trim();
@@ -592,10 +605,15 @@ export default class BoardView {
       task: prompt,
       focus: true,
     };
-    const folder = isRemote ? (matchedSpace?.folder || null) : (ws.root || matchedSpace?.folder || null);
-    if (folder) tabArgs.folder = folder;
-    if (matchedSpace?.id) tabArgs.space = matchedSpace.id;
-    if (!checking()) run("tab.new", tabArgs);
+    if (target.folder) tabArgs.folder = target.folder;
+    if (target.spaceId) tabArgs.space = target.spaceId;
+    if (!checking()) {
+      if (target.command === "space.new") {
+        run("space.new", { name: ws.name, tab: tabArgs.name, argv: tabArgs.argv, task: tabArgs.task, machine: target.machine, focus: true, ...(target.folder ? { folder: target.folder } : {}) });
+      } else {
+        run("tab.new", tabArgs);
+      }
+    }
     this.toastError = false;
     this.toast = `Started /grill-me session for ${ws.name}`;
     cx.notify();
@@ -711,22 +729,29 @@ export default class BoardView {
     this.runAction(`Start ${this.runTool}`, "board.prepare_run", args, cx, (res) => {
       const plan = res.plan ?? res.run ?? res.run_plan ?? res;
       this.runPickerForKey = null;
-      const allSpaces = spaces() ?? [];
       const localMachineId = this.data?.machine?.machine_id ?? null;
-      const isRemote = Boolean(plan.machine && plan.machine !== localMachineId);
-      const matchedSpace = allSpaces.find(
-        (sp) => (isRemote ? spaceMachine(sp) === plan.machine : !spaceMachine(sp)) && workspaceMatchesSpace(ws, sp),
-      );
-      const folder = resolveRunFolder(plan, matchedSpace, ws, localMachineId);
-      const tabArgs = {
-        name: plan.tab_name || `${ws.id}-${card.id.toLowerCase()}`,
-        argv: Array.isArray(plan.argv) && plan.argv.length ? plan.argv : [this.runTool],
-        task: plan.prompt || `${card.id}: ${card.title}`,
-        focus: false,
-      };
-      if (folder) tabArgs.folder = folder;
-      if (matchedSpace?.id) tabArgs.space = matchedSpace.id;
-      run("tab.new", tabArgs);
+      const target = planRunTarget(plan, ws, spaces() ?? [], localMachineId);
+      const name = plan.tab_name || `${ws.id}-${card.id.toLowerCase()}`;
+      const argv = Array.isArray(plan.argv) && plan.argv.length ? plan.argv : [this.runTool];
+      const task = plan.prompt || `${card.id}: ${card.title}`;
+      const where = target.machine || "This Mac";
+      try {
+        if (target.command === "space.new") {
+          const spaceArgs = { name: ws.name, tab: name, argv, task, machine: target.machine, focus: true };
+          if (target.folder) spaceArgs.folder = target.folder;
+          run("space.new", spaceArgs);
+        } else {
+          const tabArgs = { name, argv, task, focus: true };
+          if (target.folder) tabArgs.folder = target.folder;
+          if (target.spaceId) tabArgs.space = target.spaceId;
+          run("tab.new", tabArgs);
+        }
+        this.toastError = false;
+        this.toast = `Started ${argv[0]} for ${card.id} on ${where}`;
+      } catch (e) {
+        this.toastError = true;
+        this.toast = `Could not open a terminal on ${where}: ${String(e?.message ?? e)}`;
+      }
     });
   }
 
@@ -980,6 +1005,7 @@ export default class BoardView {
       this.runPickerForKey = null;
       this.linkPickerForKey = null;
       this.stagePickerOpen = false;
+      this.revealSelected = true;
     }
     this.openMenu = null;
     cx.notify();
@@ -1888,7 +1914,7 @@ export default class BoardView {
     if (!isMulti && scopes.length >= 2) {
       quickFilter = Segmented(
         "bd-quick-scope",
-        [{ id: "all", label: "All" }, ...scopes.map((sc) => ({ id: sc, label: sc }))],
+        [{ id: "all", label: "All" }, ...scopes.map((sc) => ({ id: sc, label: compactScope(sc) || sc, tooltip: sc }))],
         this.selectedScope,
         (id, cx) => {
           this.selectedScope = id;
@@ -2255,6 +2281,97 @@ export default class BoardView {
       );
   }
 
+  patchProject(ws, patch, label, cx) {
+    if (!ws?.id) return;
+    this.runAction(label, "board.patch_project", { workspace_id: ws.id, patch, actor: "human" }, cx);
+  }
+
+  renderAutopilotSettings(ws, machine, k, s) {
+    const localId = machine?.machine_id || null;
+    const machineItems = this.runMachineChoices(ws).map((m) => ({
+      id: m.id === "local" ? (localId || "local") : m.id,
+      label: m.label,
+      tooltip: m.tooltip,
+    }));
+    const activeMachine = ws.autopilot_machine || localId || "local";
+    const workerCounts = [2, 3, 4, 6];
+    const activeWorkers = String(ws.autopilot_workers ?? machine?.max_swarms ?? 3);
+    const activeTool = ws.autopilot_tool || "claude";
+    const row = (label, control) =>
+      h_flex()
+        .flex_none()
+        .min_h(32)
+        .px(8)
+        .gap(8)
+        .items_center()
+        .child(div().w(56).flex_none().text_size(TEXT.xs).text_color(k.dim).child(label))
+        .child(div().flex_1().min_w(0).child(control));
+    return v_flex()
+      .flex_none()
+      .gap(2)
+      .pb(4)
+      .when(machineItems.length > 1, (v) =>
+        v.child(
+          row(
+            "Runs on",
+            Segmented(
+              "bd-ap-machine",
+              machineItems,
+              machineItems.some((m) => m.id === activeMachine) ? activeMachine : machineItems[0]?.id,
+              (id, cx) => this.patchProject(ws, { autopilot_machine: id === "local" ? null : id }, "Set autopilot machine", cx),
+              k,
+              { fullWidth: true },
+            ),
+          ),
+        ),
+      )
+      .child(
+        row(
+          "Workers",
+          Segmented(
+            "bd-ap-workers",
+            workerCounts.map((n) => ({ id: String(n), label: String(n), flex1: true })),
+            activeWorkers,
+            (id, cx) => this.patchProject(ws, { autopilot_workers: Number(id) }, "Set autopilot workers", cx),
+            k,
+            { fullWidth: true },
+          ),
+        ),
+      )
+      .child(
+        row(
+          "Tool",
+          Segmented(
+            "bd-ap-tool",
+            [
+              { id: "agy", label: "agy", flex1: true },
+              { id: "claude", label: "Claude", flex1: true },
+              { id: "codex", label: "Codex", flex1: true },
+            ],
+            activeTool,
+            (id, cx) => this.patchProject(ws, { autopilot_tool: id }, "Set autopilot tool", cx),
+            k,
+            { fullWidth: true },
+          ),
+        ),
+      )
+      .child(
+        h_flex()
+          .id("bd-more-autopilot-tick")
+          .h(32)
+          .px(8)
+          .gap(8)
+          .items_center()
+          .rounded(6)
+          .cursor_pointer()
+          .hover((st) => st.bg(k.hover))
+          .tooltip(`Dispatch ready tasks now on ${machineItems.find((m) => m.id === activeMachine)?.label || "This Mac"}`)
+          .on_click((_e, cx) => this.runAutopilotTick(ws, cx))
+          .child(Icon("play", { size: 12, color: k.muted }))
+          .child(div().flex_1().text_size(TEXT.sm).text_color(k.fg).child("Run Autopilot now")),
+      );
+  }
+
   renderMoreMenuContent(workspaces, resolved, machine, overlapCount, k, s, cx) {
     const { singleWs, isMulti } = resolved;
     const hasDemo = workspaces.some((w) => w.is_demo);
@@ -2267,7 +2384,7 @@ export default class BoardView {
     return v_flex()
       .flex_none()
       .mt(4)
-      .w(248)
+      .w(296)
       .p(6)
       .gap(2)
       .rounded(10)
@@ -2286,10 +2403,10 @@ export default class BoardView {
               .rounded(6)
               .cursor_pointer()
               .hover((st) => st.bg(k.hover))
-              .tooltip(apOn ? "Pause Autopilot on this board" : "Enable zero-LEAD Autopilot on this board")
+              .tooltip(apOn ? "Pause Autopilot on this board" : "Dispatch queued tasks to agents automatically")
               .on_click((_e, cx) => this.setAutopilot(singleWs, !apOn, cx))
               .child(Icon("sparkles", { size: 12, color: apOn ? k.success : k.muted }))
-              .child(div().flex_1().text_size(TEXT.sm).text_color(k.fg).child(`Autopilot: ${apOn ? "ON" : "OFF"}`))
+              .child(div().flex_1().text_size(TEXT.sm).text_color(k.fg).child(apOn ? "Autopilot on" : "Autopilot paused"))
               .child(
                 h_flex()
                   .w(26)
@@ -2304,22 +2421,7 @@ export default class BoardView {
                   .child(div().size(9).rounded(4).bg(apOn ? k.success : k.dim)),
               ),
           )
-          .when(apOn, (v2) =>
-            v2.child(
-              h_flex()
-                .id("bd-more-autopilot-tick")
-                .h(30)
-                .px(8)
-                .gap(8)
-                .items_center()
-                .rounded(6)
-                .cursor_pointer()
-                .hover((st) => st.bg(k.hover))
-                .on_click((_e, cx) => this.runAutopilotTick(singleWs, cx))
-                .child(Icon("play", { size: 12, color: k.success }))
-                .child(div().flex_1().text_size(TEXT.sm).text_color(k.fg).child("Run Autopilot tick")),
-            ),
-          )
+          .child(this.renderAutopilotSettings(singleWs, machine, k, s))
           .when(Boolean(singleWs.gh_repo), (v2) =>
             v2.child(
               h_flex()
@@ -2555,7 +2657,6 @@ export default class BoardView {
       selLaneId = isMulti ? (CANONICAL_LANES.find((l) => l.kind === (selCol?.kind ?? "queue"))?.id ?? null) : sel.card.col;
     }
     const badge = !isMulti && singleWs ? wsSyncBadge(singleWs) : null;
-    const checkoutSummary = !isMulti && singleWs && (singleWs.checkouts ?? []).length > 1 ? formatCheckoutSummary(singleWs) : "";
 
     const stages = [];
     lanes.forEach(({ lane, entries }, idx) => {
@@ -2579,13 +2680,13 @@ export default class BoardView {
           .cursor_pointer()
           .when(active, (e) => e.bg(k.raised))
           .when(!active, (e) => e.hover((st) => st.bg(s.field)))
-          .tooltip(active ? "Show all stages" : `Show only ${lane.name}`)
+          .tooltip(active ? `${lane.name} · ${count}, click to show all stages` : `${lane.name} · ${count}, click to show only this stage`)
           .on_click((_e, cx) => {
             this.stageFilter = this.stageFilter === lane.id ? null : lane.id;
             cx.notify();
           })
           .child(Dot(kindColor(lane.kind, k), 6))
-          .child(div().text_size(TEXT.sm).text_color(active || isSel ? k.fg : k.muted).child(lane.name))
+          .child(div().max_w(128).truncate().text_size(TEXT.sm).text_color(active || isSel ? k.fg : k.muted).child(lane.name))
           .child(Mono(String(count), { color: count ? k.muted : k.dim }, k))
           .when(isSel, (e) => e.child(Chip(sel.card.id, { color: k.fg }, k))),
       );
@@ -2628,22 +2729,6 @@ export default class BoardView {
             },
             k,
           ),
-        ),
-      )
-      .when(Boolean(checkoutSummary), (h) =>
-        h.child(
-          h_flex()
-            .id("bd-pipe-checkouts")
-            .flex_none()
-            .gap(6)
-            .items_center()
-            .tooltip(
-              checkoutMachines(singleWs)
-                .map((m) => `${m.label}${m.root ? ` · ${shortenPath(m.root)}` : ""}${m.online ? "" : " (offline)"}`)
-                .join("\n"),
-            )
-            .child(Icon("server", { size: 12, color: k.dim }))
-            .child(div().text_size(TEXT.xs).text_color(k.dim).child(checkoutSummary)),
         ),
       )
       .when(Boolean(badge) && badge?.kind === "hybrid", (h) =>
@@ -2742,20 +2827,34 @@ export default class BoardView {
     const allLanes = this.computeLanes(resolved);
     const lanes = this.stageFilter ? allLanes.filter((l) => l.lane.id === this.stageFilter) : allLanes;
 
+    if (this.revealSelected && selectedEntry && this.viewMode !== "list" && this.lanesScroll) {
+      const idx = lanes.findIndex(({ entries }) =>
+        entries.some((e) => e.ws.id === selectedEntry.ws.id && e.card.id === selectedEntry.card.id),
+      );
+      if (idx >= 0) {
+        try {
+          this.lanesScroll.scroll_to_item(idx);
+        } catch {}
+      }
+      this.revealSelected = false;
+    }
+
+    let lanesRow = h_flex()
+      .id("bd-lanes")
+      .flex_1()
+      .min_w(0)
+      .h_full()
+      .min_h(0)
+      .items_stretch()
+      .p(12)
+      .gap(8)
+      .overflow_x_scrollbar();
+    if (this.lanesScroll) lanesRow = lanesRow.track_scroll(this.lanesScroll);
+
     const main =
       this.viewMode === "list"
         ? this.renderListView(lanes, resolved, liveAgents, liveTerms, k, s, cx)
-        : h_flex()
-            .id("bd-lanes")
-            .flex_1()
-            .min_w(0)
-            .h_full()
-            .min_h(0)
-            .items_stretch()
-            .p(12)
-            .gap(8)
-            .overflow_x_scrollbar()
-            .children(lanes.map(({ lane, entries }) => this.renderLane(lane, entries, resolved, liveAgents, liveTerms, k, s, cx)));
+        : lanesRow.children(lanes.map(({ lane, entries }) => this.renderLane(lane, entries, resolved, liveAgents, liveTerms, k, s, cx)));
 
     return h_flex()
       .flex_1()
@@ -4035,6 +4134,7 @@ export default class BoardView {
                     onClick: (_e, cx) => {
                       this.runPickerForKey = key;
                       this.linkPickerForKey = null;
+                      if (RUN_TOOLS.some((t) => t.id === ws.autopilot_tool)) this.runTool = ws.autopilot_tool;
                       cx.notify();
                     },
                   },
@@ -4088,6 +4188,9 @@ export default class BoardView {
               .child(
                 div()
                   .id(`bd-insp-ws-${ws.id}`)
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
                   .text_size(TEXT.xs)
                   .text_color(k.dim)
                   .cursor_pointer()
@@ -4096,29 +4199,6 @@ export default class BoardView {
                   .on_click((_e, cx) => this.applyContext({ kind: "ws", wsId: ws.id }, cx))
                   .child(`${ws.group || "Personal"} · ${ws.name}`),
               )
-              .child(Mono(card.id, { color: k.muted }, k))
-              .when(isHighPriority, (h) =>
-                h.child(
-                  div()
-                    .id(`bd-insp-pri-${ws.id}-${card.id}`)
-                    .flex_none()
-                    .tooltip("High priority")
-                    .child(Dot(k.working, 6)),
-                ),
-              )
-              .children(pres.issues.slice(0, 3).map((ref) => Chip(ref, {}, k)))
-              .child(
-                h_flex()
-                  .id(`bd-insp-stage-${card.id}`)
-                  .cursor_pointer()
-                  .tooltip("Click to move to another column")
-                  .on_click((_e, cx) => {
-                    this.stagePickerOpen = !this.stagePickerOpen;
-                    cx.notify();
-                  })
-                  .child(Tag(col.name, { dot: kindColor(col.kind, k) }, k)),
-              )
-              .child(div().flex_1())
               .child(
                 Button(
                   "bd-insp-close",
@@ -4137,6 +4217,35 @@ export default class BoardView {
                   },
                   k,
                 ),
+              ),
+          )
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .min_w(0)
+              .child(Mono(card.id, { color: k.muted }, k))
+              .when(isHighPriority, (h) =>
+                h.child(
+                  div()
+                    .id(`bd-insp-pri-${ws.id}-${card.id}`)
+                    .flex_none()
+                    .tooltip("High priority")
+                    .child(Dot(k.working, 6)),
+                ),
+              )
+              .children(pres.issues.slice(0, 3).map((ref) => Chip(ref, {}, k)))
+              .child(
+                h_flex()
+                  .id(`bd-insp-stage-${card.id}`)
+                  .min_w(0)
+                  .cursor_pointer()
+                  .tooltip(`${col.name}, click to move to another column`)
+                  .on_click((_e, cx) => {
+                    this.stagePickerOpen = !this.stagePickerOpen;
+                    cx.notify();
+                  })
+                  .child(Tag(col.name, { dot: kindColor(col.kind, k) }, k)),
               ),
           )
           .when(this.stagePickerOpen, (hdr) =>
@@ -4176,19 +4285,13 @@ export default class BoardView {
             ),
           )
           .child(div().text_size(TEXT.lg).font_medium().line_height("22px").text_color(k.fg).whitespace_normal().child(pres.cleanTitle))
-          .when(pres.scopes.length > 0 || (ws.checkouts ?? []).length > 1, (hdr) =>
+          .when(pres.scopes.length > 0, (hdr) =>
             hdr.child(
               h_flex()
                 .gap(6)
                 .items_center()
                 .flex_wrap()
-                .children(pres.scopes.map((sc) => Chip(sc.short, { mono: false }, k)))
-                .when((ws.checkouts ?? []).length > 1, (h) =>
-                  h
-                    .child(div().flex_1())
-                    .child(Icon("server", { size: 12, color: k.dim }))
-                    .child(div().text_size(TEXT.xs).text_color(k.dim).child(formatCheckoutSummary(ws))),
-                ),
+                .children(pres.scopes.map((sc) => Chip(sc.short, { mono: false }, k))),
             ),
           ),
       )

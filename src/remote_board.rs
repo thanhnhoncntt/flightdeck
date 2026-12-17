@@ -368,6 +368,10 @@ pub(crate) fn workspace_view_from_snapshot(
         }
     }
 
+    let redacted_state_repo = manifest["state_repo"]
+        .as_str()
+        .map(machine::redact_repo_url)
+        .filter(|s| !s.is_empty());
     let ws = json!({
         "id": entry.id,
         "name": name,
@@ -381,11 +385,16 @@ pub(crate) fn workspace_view_from_snapshot(
         "scopes": manifest["scopes"].as_array().cloned().unwrap_or_default(),
         "repos": repos,
         "max_attempts": manifest["max_attempts"].as_u64().unwrap_or(3),
-        "state_repo": manifest["state_repo"],
+        "state_repo": redacted_state_repo,
+        "sync_enabled": manifest["sync_enabled"].as_bool().unwrap_or(false),
         "autopilot": manifest["autopilot"].as_bool().unwrap_or(false),
         "autopilot_tool": manifest["autopilot_tool"].as_str().unwrap_or("agy"),
         "autopilot_review_tool": manifest["autopilot_review_tool"].as_str().unwrap_or("claude"),
         "autopilot_timeout_mins": manifest["autopilot_timeout_mins"].as_u64().unwrap_or(25),
+        "autopilot_machine": manifest["autopilot_machine"],
+        "autopilot_workers": manifest["autopilot_workers"],
+        "allow_parallel_scopes": manifest["allow_parallel_scopes"].as_bool().unwrap_or(false),
+        "autopilot_skip_permissions": manifest["autopilot_skip_permissions"].as_bool().unwrap_or(false),
         "gh_repo": manifest["gh_repo"],
         "gh_label": manifest["gh_label"],
         "id_prefix": manifest["id_prefix"],

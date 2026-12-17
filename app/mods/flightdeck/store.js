@@ -223,6 +223,16 @@ export function workspaceMatchesSpace(ws, space) {
   const wsRoot = String(ws.root || "").replace(/\/+$/, "");
   const spFolder = String(space.folder || "").replace(/\/+$/, "");
   if (wsRoot && spFolder && wsRoot === spFolder) return true;
+  if (spFolder && Array.isArray(ws.checkouts) && ws.checkouts.length) {
+    const spMachine = space.machine || machineOf(space.id) || null;
+    const hit = ws.checkouts.some((c) => {
+      if (!c) return false;
+      const root = String(c.root || "").replace(/\/+$/, "");
+      if (root !== spFolder) return false;
+      return c.local ? !spMachine : !spMachine || spMachine === c.machine;
+    });
+    if (hit) return true;
+  }
   const spName = String(space.name || "").trim().toLowerCase();
   if (!spName) return false;
   if (String(ws.id || "").toLowerCase() === spName) return true;
@@ -244,8 +254,61 @@ export function dedupeLocalSpaces(spacesList = []) {
 
 export function resolveRunFolder(plan, matchedSpace, ws, localMachineId = null) {
   const isRemote = Boolean(plan?.machine && plan.machine !== localMachineId);
-  if (isRemote) return matchedSpace?.folder || null;
+  if (isRemote) {
+    const pf = String(plan?.folder || "").replace(/\/+$/, "");
+    const root = String(ws?.root || "").replace(/\/+$/, "");
+    if (pf && pf !== root && !(root && pf.startsWith(`${root}/`))) return plan.folder;
+    return matchedSpace?.folder || null;
+  }
   return plan?.folder || ws?.root || matchedSpace?.folder || null;
+}
+
+function trimSlash(p) {
+  return String(p ?? "").replace(/\/+$/, "");
+}
+
+function underFolder(path, root) {
+  const a = trimSlash(path);
+  const b = trimSlash(root);
+  return Boolean(a && b && (a === b || a.startsWith(`${b}/`)));
+}
+
+export function planRunTarget(plan, ws, spacesList = [], localMachineId = null) {
+  const machine = plan?.machine && plan.machine !== localMachineId ? String(plan.machine) : null;
+  const isRemote = Boolean(machine);
+  const checkouts = checkoutMachines(ws);
+  const checkout = checkouts.find((m) => (isRemote ? m.machine === machine : m.local)) ?? null;
+  const onMachine = (spacesList ?? []).filter((sp) => {
+    const m = sp?.machine || machineOf(sp?.id) || null;
+    return isRemote ? m === machine : !m;
+  });
+
+  let folder;
+  if (isRemote) {
+    const root = checkout?.root || "";
+    folder = root ? (underFolder(plan?.folder, root) ? trimSlash(plan.folder) : trimSlash(root)) : null;
+  } else {
+    folder = plan?.folder || checkout?.root || ws?.root || null;
+  }
+
+  const roots = [checkout?.root, isRemote ? null : ws?.root].filter(Boolean).map(trimSlash);
+  let space =
+    onMachine.find((sp) => folder && trimSlash(sp.folder) === trimSlash(folder)) ??
+    onMachine.find((sp) => roots.includes(trimSlash(sp.folder))) ??
+    onMachine.find((sp) => roots.some((r) => underFolder(folder, sp.folder) && underFolder(sp.folder, r))) ??
+    null;
+  if (!space && (!isRemote || !checkout)) {
+    space = onMachine.find((sp) => workspaceMatchesSpace(ws, sp)) ?? null;
+  }
+  if (isRemote && !folder) folder = space?.folder || null;
+
+  return {
+    isRemote,
+    machine,
+    folder: folder || null,
+    spaceId: space?.id ?? null,
+    command: isRemote && !space ? "space.new" : "tab.new",
+  };
 }
 
 export function isSpaceInContext(spaceRef, workspaces = [], ctx = { kind: "all" }) {
@@ -393,12 +456,20 @@ function agentInWorkspace(agent, term, ws, spaceById) {
     if (!name) return false;
     return name === String(ws.id ?? "").toLowerCase() || name === String(ws.name ?? "").toLowerCase();
   }
-  if (workspaceMatchesSpace(ws, sp)) return true;
   const folder = String(sp.folder ?? "").replace(/\/+$/, "");
-  return Boolean(
-    folder &&
-      (ws.checkouts ?? []).some((c) => String(c?.root ?? "").replace(/\/+$/, "") === folder),
-  );
+  if (!folder) return workspaceMatchesSpace(ws, sp);
+  const spMachine = sp.machine || machineOf(sp.id) || null;
+  const checkouts = Array.isArray(ws.checkouts) ? ws.checkouts : [];
+  if (checkouts.length) {
+    return checkouts.some((c) => {
+      const root = String(c?.root ?? "").replace(/\/+$/, "");
+      if (!root || !(folder === root || folder.startsWith(`${root}/`))) return false;
+      return c.local ? !spMachine : spMachine === c.machine;
+    });
+  }
+  const root = String(ws.root ?? "").replace(/\/+$/, "");
+  if (root && (folder === root || folder.startsWith(`${root}/`))) return ws.remote_machine ? spMachine === ws.remote_machine : !spMachine;
+  return !root && workspaceMatchesSpace(ws, sp);
 }
 
 export function resolveActiveCardAgent(card, agentsList = [], terminalsList = [], opts = {}) {
@@ -1039,14 +1110,20 @@ export function formatCheckoutSummary(ws, localLabel = "This Mac") {
   return `${machinesList.length} Macs · ${names}`;
 }
 
+export function redactRepoUrl(url) {
+  const raw = String(url ?? "").trim();
+  if (!raw) return "";
+  return raw.replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]*@/gi, "$1");
+}
+
 export function wsSyncBadge(ws) {
   if (!ws) return null;
   const mode = ws.sync_mode || (ws.remote_machine ? "remote-bridge" : "local");
   if (mode === "hybrid") {
     const st = ws.sync_state ?? {};
-    if (st.status === "error") return { kind: "hybrid", label: "Sync error", tone: "red", detail: st.error || "" };
-    if (st.status === "synced" || st.last_sync_ms) return { kind: "hybrid", label: "Hybrid synced", tone: "green", detail: st.repo || "" };
-    return { kind: "hybrid", label: "Hybrid", tone: null, detail: st.repo || "" };
+    if (st.status === "error") return { kind: "hybrid", label: "Sync error", tone: "red", detail: redactRepoUrl(st.error || "") };
+    if (st.status === "synced" || st.last_sync_ms) return { kind: "hybrid", label: "Hybrid synced", tone: "green", detail: redactRepoUrl(st.repo) };
+    return { kind: "hybrid", label: "Hybrid", tone: null, detail: redactRepoUrl(st.repo) };
   }
   if (mode === "remote-bridge" || ws.remote_machine) {
     const remote = ws.remote_machine || checkoutMachines(ws).find((m) => !m.local)?.machine || "remote";
