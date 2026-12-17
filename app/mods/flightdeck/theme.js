@@ -57,7 +57,17 @@ export function alpha(hex, ratio) {
   return `${clean}${byte}`;
 }
 
+let tokenCache = { at: 0, val: null };
+
 export function tokens() {
+  const now = Date.now();
+  if (tokenCache.val && now - tokenCache.at < 500) return tokenCache.val;
+  const val = computeTokens();
+  tokenCache = { at: now, val };
+  return val;
+}
+
+function computeTokens() {
   let t = {};
   try {
     t = theme() ?? {};
@@ -119,7 +129,17 @@ export function tokens() {
   };
 }
 
+const surfaceMemo = new WeakMap();
+
 export function surfaces(k = tokens()) {
+  const cached = surfaceMemo.get(k);
+  if (cached) return cached;
+  const fresh = computeSurfaces(k);
+  surfaceMemo.set(k, fresh);
+  return fresh;
+}
+
+function computeSurfaces(k) {
   if (k.dark) {
     return {
       canvas: GRAPHITE.canvas,

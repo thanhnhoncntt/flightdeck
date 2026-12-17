@@ -376,18 +376,35 @@ export function shortToolName(raw) {
   return s;
 }
 
-function matchesCardIdInText(text, cardId) {
-  if (!text || !cardId || cardId.length < 3) return false;
-  const escaped = cardId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(^|[^A-Za-z0-9])${escaped}([^A-Za-z0-9]|$)`, "i").test(String(text));
+const cardIdReMemo = new Map();
+
+function cardIdRegex(cardId) {
+  let re = cardIdReMemo.get(cardId);
+  if (!re) {
+    const escaped = cardId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    re = new RegExp(`(^|[^A-Za-z0-9])${escaped}([^A-Za-z0-9]|$)`, "i");
+    if (cardIdReMemo.size > 2000) cardIdReMemo.clear();
+    cardIdReMemo.set(cardId, re);
+  }
+  return re;
 }
 
-export function resolveCardSubSessions(rootAddr, agentsList = [], terminalsList = []) {
-  if (!rootAddr) return [];
+function matchesCardIdInText(text, cardId) {
+  if (!text || !cardId || cardId.length < 3) return false;
+  return cardIdRegex(cardId).test(String(text));
+}
+
+const liveIndexMemo = new WeakMap();
+
+function liveIndex(agentsList, terminalsList) {
+  const aKey = Array.isArray(agentsList) ? agentsList : null;
+  const tKey = Array.isArray(terminalsList) ? terminalsList : null;
+  if (aKey && tKey) {
+    const hit = liveIndexMemo.get(aKey);
+    if (hit && hit.t === tKey) return hit.idx;
+  }
   const liveAgents = (agentsList ?? []).filter((a) => a?.address);
   const liveTerms = (terminalsList ?? []).filter((t) => t?.address && t.state !== "exited");
-  const agentByAddr = new Map(liveAgents.map((a) => [a.address, a]));
-
   const kidsByParent = new Map();
   for (const t of liveTerms) {
     if (!t.parent) continue;
@@ -395,6 +412,20 @@ export function resolveCardSubSessions(rootAddr, agentsList = [], terminalsList 
     list.push(t);
     kidsByParent.set(t.parent, list);
   }
+  const index = {
+    liveAgents,
+    liveTerms,
+    agentByAddr: new Map(liveAgents.map((a) => [a.address, a])),
+    termByAddr: new Map(liveTerms.map((t) => [t.address, t])),
+    kidsByParent,
+  };
+  if (aKey && tKey) liveIndexMemo.set(aKey, { t: tKey, idx: index });
+  return index;
+}
+
+export function resolveCardSubSessions(rootAddr, agentsList = [], terminalsList = []) {
+  if (!rootAddr) return [];
+  const { agentByAddr, kidsByParent } = liveIndex(agentsList, terminalsList);
 
   const out = [];
   const seen = new Set([rootAddr]);
@@ -441,9 +472,8 @@ function softTicketHit(text, tokens) {
   const t = String(text ?? "").toLowerCase();
   if (!t) return null;
   for (const tok of tokens) {
-    const p = tok.prefix.toLowerCase();
-    if (new RegExp(`(^|[^a-z0-9])${p}[-_ ]?0*${tok.num}(?![0-9])`).test(t)) return tok.key;
-    if (tok.num.length >= 3 && new RegExp(`(^|[a-z_ -])0*${tok.num}(?![0-9])`).test(t)) return tok.key;
+    if (tok.re1.test(t)) return tok.key;
+    if (tok.re2 && tok.re2.test(t)) return tok.key;
   }
   return null;
 }
@@ -472,13 +502,31 @@ function agentInWorkspace(agent, term, ws, spaceById) {
   return !root && workspaceMatchesSpace(ws, sp);
 }
 
+const agentMemo = new WeakMap();
+
 export function resolveActiveCardAgent(card, agentsList = [], terminalsList = [], opts = {}) {
-  if (!card) return null;
+  if (!card || typeof card !== "object") return null;
+  const o = opts ?? {};
+  const entries = agentMemo.get(card) ?? [];
+  const ws = o.ws ?? null;
+  const sp = o.spaces ?? null;
+  const soft = o.soft ?? true;
+  const ex = o.exclude ?? null;
+  for (const e of entries) {
+    if (e.a === agentsList && e.t === terminalsList && e.ws === ws && e.sp === sp && e.soft === soft && e.ex === ex) {
+      return e.result;
+    }
+  }
+  const result = resolveActiveCardAgentUncached(card, agentsList, terminalsList, o);
+  const fresh = entries.filter((e) => e.a === agentsList && e.t === terminalsList).slice(-3);
+  fresh.push({ a: agentsList, t: terminalsList, ws, sp, soft, ex, result });
+  agentMemo.set(card, fresh);
+  return result;
+}
+
+function resolveActiveCardAgentUncached(card, agentsList = [], terminalsList = [], opts = {}) {
   const { ws = null, spaces: spacesList = [], soft = true, exclude = null } = opts ?? {};
-  const liveAgents = (agentsList ?? []).filter((a) => a?.address);
-  const liveTerms = (terminalsList ?? []).filter((t) => t?.address && t.state !== "exited");
-  const agentByAddr = new Map(liveAgents.map((a) => [a.address, a]));
-  const termByAddr = new Map(liveTerms.map((t) => [t.address, t]));
+  const { liveAgents, liveTerms, agentByAddr, termByAddr } = liveIndex(agentsList, terminalsList);
 
   const fromLive = (agent, term) => {
     const address = agent?.address ?? term?.address;
@@ -494,7 +542,7 @@ export function resolveActiveCardAgent(card, agentsList = [], terminalsList = []
     );
     const tool = shortToolName(agent?.program?.name || agent?.app || term?.program?.name || card.last_writer_model);
     const machine = machineOf(address) || card.owner_machine || null;
-    const subSessions = resolveCardSubSessions(address, liveAgents, liveTerms);
+    const subSessions = resolveCardSubSessions(address, agentsList, terminalsList);
     return {
       address,
       name,
@@ -1029,15 +1077,27 @@ export function compactScope(scope) {
   return SCOPE_ALIASES[s.toLowerCase()] ?? s;
 }
 
+const ticketMemo = new Map();
+
 export function extractTicketTokens(text) {
   const src = String(text ?? "");
+  const cached = ticketMemo.get(src);
+  if (cached) return cached;
   const out = [];
   const seen = new Set();
   const push = (prefix, num) => {
     const key = `${prefix.toUpperCase()}-${Number(num)}`;
     if (seen.has(key)) return;
     seen.add(key);
-    out.push({ key, prefix: prefix.toUpperCase(), num: String(Number(num)) });
+    const n = String(Number(num));
+    const p = prefix.toLowerCase();
+    out.push({
+      key,
+      prefix: prefix.toUpperCase(),
+      num: n,
+      re1: new RegExp(`(^|[^a-z0-9])${p}[-_ ]?0*${n}(?![0-9])`),
+      re2: n.length >= 3 ? new RegExp(`(^|[a-z_ -])0*${n}(?![0-9])`) : null,
+    });
   };
   const re = /\b([A-Z]{2,5})-(\d{1,5})((?:\/\d{1,5})*)\b/gi;
   let m;
@@ -1045,10 +1105,25 @@ export function extractTicketTokens(text) {
     push(m[1], m[2]);
     for (const extra of (m[3] || "").split("/").filter(Boolean)) push(m[1], extra);
   }
+  if (ticketMemo.size > 500) ticketMemo.clear();
+  ticketMemo.set(src, out);
   return out;
 }
 
+const presentationMemo = new WeakMap();
+
 export function formatCardPresentation(card) {
+  if (card && typeof card === "object") {
+    const cached = presentationMemo.get(card);
+    if (cached) return cached;
+    const fresh = formatCardPresentationUncached(card);
+    presentationMemo.set(card, fresh);
+    return fresh;
+  }
+  return formatCardPresentationUncached(card);
+}
+
+function formatCardPresentationUncached(card) {
   const title = String(card?.title ?? "").trim();
   const issues = [];
   const addIssue = (ref) => {

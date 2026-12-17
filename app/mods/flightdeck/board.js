@@ -2020,7 +2020,7 @@ export default class BoardView {
             cx.notify();
           })
           .trigger(ctxTrigger)
-          .content(this.renderContextMenuContent(workspaces, resolved, needsQueue, k, s, cx)),
+          .content(this.openMenu === "ctx" ? this.renderContextMenuContent(workspaces, resolved, needsQueue, k, s, cx) : div()),
       )
       .when(Boolean(quickFilter), (h) => h.child(quickFilter))
       .child(div().flex_1())
@@ -2084,7 +2084,7 @@ export default class BoardView {
             cx.notify();
           })
           .trigger(moreTrigger)
-          .content(this.renderMoreMenuContent(workspaces, resolved, machine, overlapCount, k, s, cx)),
+          .content(this.openMenu === "more" ? this.renderMoreMenuContent(workspaces, resolved, machine, overlapCount, k, s, cx) : div()),
       );
   }
 
@@ -2590,6 +2590,14 @@ export default class BoardView {
   }
 
   computeLanes(resolved) {
+    const c = this.lanesCache;
+    if (c && c.resolved === resolved && c.scope === this.selectedScope) return c.lanes;
+    const lanes = this.computeLanesUncached(resolved);
+    this.lanesCache = { resolved, scope: this.selectedScope, lanes };
+    return lanes;
+  }
+
+  computeLanesUncached(resolved) {
     const { isMulti, singleWs, list } = resolved;
     if (!isMulti && singleWs) {
       const visibleCards = filterBoardCards(singleWs.cards ?? [], this.selectedScope);

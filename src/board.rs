@@ -2565,6 +2565,7 @@ impl BoardStore {
             for (mut card, path) in load_cards_with_paths(&root) {
                 if !seen.contains(card.col.as_str()) {
                     card.col = fallback.clone();
+                    card.updated_at_ms = Some(paths::now_ms());
                     write_typed_json(&path, &card)?;
                 }
             }
@@ -2662,9 +2663,9 @@ impl BoardStore {
                 };
             }
             if let Some(enabled) = patch.sync_enabled {
-                if actor == Actor::Agent && enabled {
+                if actor == Actor::Agent {
                     return Err(
-                        "agents cannot enable sync_enabled; enabling state sync requires human approval"
+                        "agents cannot modify sync_enabled; changing state sync opt-in requires human approval"
                             .into(),
                     );
                 }
@@ -8147,6 +8148,19 @@ mod tests {
                     "osshop",
                     ProjectPatch {
                         sync_enabled: Some(true),
+                        ..Default::default()
+                    },
+                    false,
+                    Actor::Agent,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .patch_project(
+                    "osshop",
+                    ProjectPatch {
+                        sync_enabled: Some(false),
                         ..Default::default()
                     },
                     false,

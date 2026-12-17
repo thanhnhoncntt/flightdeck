@@ -15,8 +15,7 @@ use serde_json::{Value, json};
 use super::{
     BoardConfig, BoardStore, Card, CardStep, ColumnDef, DecisionGate, EvidenceBadge, ExecTrack,
     ProjectManifest, ScreenshotRef, SyncStateInfo, effective_project_key, fnv1a_64, load_board,
-    load_cards_with_paths, load_manifest, next_card_id, remote_board, safe_card_filename,
-    write_card, write_typed_json,
+    load_manifest, next_card_id, remote_board, safe_card_filename, write_card, write_typed_json,
 };
 use crate::board_ops;
 use crate::machine::{self, AuthProfile, MachineConfig};
@@ -568,6 +567,32 @@ fn load_remote_cards(cards_dir: &Path) -> BTreeMap<String, (Card, PathBuf, u64)>
     map
 }
 
+fn load_cards_strict(ws_root: &Path) -> Result<Vec<(Card, PathBuf)>, String> {
+    let dir = ws_root.join(".flightdeck/tasks");
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let entries =
+        std::fs::read_dir(&dir).map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+    let mut cards = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("failed to read {}: {e}", dir.display()))?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("corrupt card file {}: {e}", path.display()))?;
+        let card: Card = serde_json::from_str(&text)
+            .map_err(|e| format!("corrupt card file {}: {e}", path.display()))?;
+        if card.id.trim().is_empty() {
+            return Err(format!("corrupt card file {}: empty id", path.display()));
+        }
+        cards.push((card, path));
+    }
+    Ok(cards)
+}
+
 fn load_tombstones(path: &Path) -> Tombstones {
     std::fs::read_to_string(path)
         .ok()
@@ -1110,11 +1135,12 @@ fn merge_cards_3way(
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    let merged_ts = local
-        .updated_at_ms
-        .unwrap_or(0)
-        .max(remote.updated_at_ms.unwrap_or(0))
-        .max(now_ms);
+    let merged_ts = match (local.updated_at_ms, remote.updated_at_ms) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => Some(now_ms),
+    };
 
     Card {
         id: local.id.clone(),
@@ -1227,7 +1253,7 @@ fn merge_cards_3way(
         started_at_ms,
         last_activity_ms,
         created_at_ms,
-        updated_at_ms: Some(merged_ts),
+        updated_at_ms: merged_ts,
         priority: pick_scalar(
             base.map(|b| &b.priority),
             &local.priority,
@@ -1295,7 +1321,7 @@ fn merge_workspace_and_board_dir(
         local_manifest.project_key = Some(pk.to_string());
     }
     let mut local_board = load_board(ws_root)?;
-    let local_cards_vec = load_cards_with_paths(ws_root);
+    let local_cards_vec = load_cards_strict(ws_root)?;
     let mut local_cards: BTreeMap<String, (Card, PathBuf, u64)> = BTreeMap::new();
     for (card, path) in local_cards_vec {
         let mtime = file_mtime_ms(&path);
@@ -1395,14 +1421,6 @@ fn merge_workspace_and_board_dir(
                     let _ = std::fs::remove_file(r_path);
                     continue;
                 }
-                if let Some(base_card) = load_base_card(clone_dir, base_commit, board_slug, &id)
-                    && cards_semantically_equal(r_card, &base_card)
-                {
-                    merged_tomb.deleted.insert(id.clone(), now);
-                    let _ = std::fs::remove_file(r_path);
-                    pushed += 1;
-                    continue;
-                }
                 write_card(ws_root, r_card)?;
                 local_changed = true;
                 pulled += 1;
@@ -1411,14 +1429,6 @@ fn merge_workspace_and_board_dir(
             (Some((l_card, l_path, l_mtime)), None) => {
                 let l_ts = card_recency_ms(l_card, *l_mtime);
                 if tomb_ts.is_some_and(|del| del >= l_ts) {
-                    let _ = std::fs::remove_file(l_path);
-                    local_changed = true;
-                    continue;
-                }
-                if let Some(base_card) = load_base_card(clone_dir, base_commit, board_slug, &id)
-                    && cards_semantically_equal(l_card, &base_card)
-                {
-                    merged_tomb.deleted.insert(id.clone(), now);
                     let _ = std::fs::remove_file(l_path);
                     local_changed = true;
                     continue;
@@ -2370,16 +2380,88 @@ mod tests {
         );
 
         std::fs::remove_file(osshop_dir.join(".flightdeck/tasks/FD-1.json")).unwrap();
+        let restored = sync_workspace_state_with_cache(&store_a, "osshop", &mac_a_cache).unwrap();
+        assert_eq!(restored.pulled, 1);
+        assert!(
+            load_cards(&osshop_dir).iter().any(|c| c.id == "FD-1"),
+            "missing file without explicit tombstone must be pulled back, never inferred as deleted"
+        );
+        sync_workspace_state_with_cache(&store_b, "shopms", &mac_b_cache).unwrap();
+        assert!(load_cards(&shopms_dir).iter().any(|c| c.id == "FD-1"));
+
+        store_a
+            .move_card_as("osshop", "FD-1", "swarm", Actor::Human)
+            .unwrap();
         sync_workspace_state_with_cache(&store_a, "osshop", &mac_a_cache).unwrap();
         sync_workspace_state_with_cache(&store_b, "shopms", &mac_b_cache).unwrap();
-        assert!(
-            !load_cards(&osshop_dir).iter().any(|c| c.id == "FD-1"),
-            "base-tracked removal must not resurrect unmodified card"
+
+        let mut a_move = store_a
+            .move_card_as("osshop", "FD-1", "commit_gate", Actor::Human)
+            .unwrap();
+        a_move.updated_at_ms = Some(1_800_000_001_000);
+        write_card(&osshop_dir, &a_move).unwrap();
+
+        let mut b_move = store_b
+            .move_card_as("shopms", "FD-1", "ready", Actor::Human)
+            .unwrap();
+        b_move.updated_at_ms = Some(1_800_000_002_000);
+        write_card(&shopms_dir, &b_move).unwrap();
+
+        sync_workspace_state_with_cache(&store_a, "osshop", &mac_a_cache).unwrap();
+        let b_wins = sync_workspace_state_with_cache(&store_b, "shopms", &mac_b_cache).unwrap();
+        assert_eq!(b_wins.pushed, 1);
+        sync_workspace_state_with_cache(&store_a, "osshop", &mac_a_cache).unwrap();
+        assert_eq!(
+            load_cards(&osshop_dir)
+                .into_iter()
+                .find(|c| c.id == "FD-1")
+                .unwrap()
+                .col,
+            "ready",
+            "later edit updated_at_ms must win same-field conflict even when earlier edit synced later"
         );
-        assert!(
-            !load_cards(&shopms_dir).iter().any(|c| c.id == "FD-1"),
-            "base-tracked removal must propagate to peer"
+        assert_eq!(
+            load_cards(&shopms_dir)
+                .into_iter()
+                .find(|c| c.id == "FD-1")
+                .unwrap()
+                .col,
+            "ready"
         );
+
+        let fd9_path = shopms_dir.join(".flightdeck/tasks/FD-9.json");
+        store_b
+            .create_card(
+                "shopms",
+                Some("FD-9"),
+                "Must survive truncation",
+                Some("ready"),
+                vec![],
+                None,
+            )
+            .unwrap();
+        sync_workspace_state_with_cache(&store_b, "shopms", &mac_b_cache).unwrap();
+        sync_workspace_state_with_cache(&store_a, "osshop", &mac_a_cache).unwrap();
+        assert!(load_cards(&osshop_dir).iter().any(|c| c.id == "FD-9"));
+
+        let raw_fd9 = std::fs::read(&fd9_path).unwrap();
+        std::fs::write(&fd9_path, &raw_fd9[..40.min(raw_fd9.len())]).unwrap();
+        let corrupt_err =
+            sync_workspace_state_with_cache(&store_b, "shopms", &mac_b_cache).unwrap_err();
+        assert!(
+            corrupt_err.contains("corrupt card file"),
+            "expected corrupt card abort, got: {corrupt_err}"
+        );
+        assert_eq!(
+            store_b.view_json()["workspaces"][0]["sync_state"]["status"],
+            "error"
+        );
+        sync_workspace_state_with_cache(&store_a, "osshop", &mac_a_cache).unwrap();
+        assert!(
+            load_cards(&osshop_dir).iter().any(|c| c.id == "FD-9"),
+            "truncated card on Mac B must NEVER wipe FD-9 from state repo or Mac A"
+        );
+        std::fs::write(&fd9_path, raw_fd9).unwrap();
 
         store_a
             .patch_project(
