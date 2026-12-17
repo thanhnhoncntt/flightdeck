@@ -1,0 +1,34 @@
+{
+  "place": "none",
+  "title": "Flightdeck",
+  "focusable": true,
+  "palette": [
+    {
+      "title": "Flightdeck Layout",
+      "command": "layout.switch",
+      "args": { "name": "flightdeck" },
+      "group": "Flightdeck",
+      "words": "flightdeck layout swarm bell routines"
+    },
+    {
+      "title": "Swarm Graph",
+      "command": "tab.new",
+      "args": { "mod": "flightdeck", "props": { "app": "swarm" }, "name": "Swarm" },
+      "group": "Flightdeck",
+      "words": "swarm panorama tree subagents remote agents"
+    },
+    {
+      "title": "Routines",
+      "command": "tab.new",
+      "args": { "mod": "flightdeck", "props": { "app": "routines" }, "name": "Routines" },
+      "group": "Flightdeck",
+      "words": "routines cron schedule workflow approval ask"
+    },
+    {
+      "title": "Notifications Bell",
+      "command": "flightdeck.bell",
+      "group": "Flightdeck",
+      "words": "bell inbox notifications unread mute sound"
+    }
+  ]
+}

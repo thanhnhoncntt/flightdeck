@@ -1,0 +1,5 @@
+/target/
+.DS_Store
+*.swp
+app/mods/*/jsconfig.json
+app/mods/*/*.d.ts

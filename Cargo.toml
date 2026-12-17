@@ -1,0 +1,23 @@
+[package]
+name = "flightdeck"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+description = "Lightweight Herdr App companion: Swarm Graph, Orca-style Agent Bell, and T3-style Durable Routines"
+
+[[bin]]
+name = "flightdeck"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
