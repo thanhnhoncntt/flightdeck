@@ -502,6 +502,20 @@ function agentInWorkspace(agent, term, ws, spaceById) {
   return !root && workspaceMatchesSpace(ws, sp);
 }
 
+function rootAncestor(addr, termByAddr, isOwned = null, agentByAddr = null) {
+  let cur = addr;
+  let owned = false;
+  const seen = new Set();
+  while (cur && !seen.has(cur)) {
+    seen.add(cur);
+    if (cur !== addr && isOwned && isOwned(cur)) owned = true;
+    const t = termByAddr.get(cur);
+    if (!t?.parent || !(termByAddr.has(t.parent) || agentByAddr?.has(t.parent))) break;
+    cur = t.parent;
+  }
+  return { root: cur, owned };
+}
+
 const agentMemo = new WeakMap();
 
 export function resolveActiveCardAgent(card, agentsList = [], terminalsList = [], opts = {}) {
@@ -621,6 +635,22 @@ function resolveActiveCardAgentUncached(card, agentsList = [], terminalsList = [
       if (!agentInWorkspace(null, t, ws, spaceById)) continue;
       const hit = softTicketHit(t.name, tickets) || softTicketHit(t.title, tickets);
       if (hit) return { ...fromLive(null, t), softMatched: true, matchedTicket: hit };
+    }
+    // Workers spawned by a lead (`agy-bl263b-r` under t112) are hc children: scope them by their root
+    // ancestor's space and never claim a subtree already owned by an explicitly linked session.
+    for (const t of liveTerms) {
+      if (!t.parent || skip(t.address)) continue;
+      const anc = rootAncestor(t.address, termByAddr, skip, agentByAddr);
+      if (anc.owned) continue;
+      if (!agentInWorkspace(agentByAddr.get(anc.root) ?? null, termByAddr.get(anc.root), ws, spaceById)) continue;
+      const a = agentByAddr.get(t.address);
+      const hit =
+        softTicketHit(a?.tab_name, tickets) ||
+        softTicketHit(a?.pane_name, tickets) ||
+        softTicketHit(t.name, tickets) ||
+        softTicketHit(a?.title, tickets) ||
+        softTicketHit(t.title, tickets);
+      if (hit) return { ...fromLive(a, t), softMatched: true, matchedTicket: hit };
     }
   }
 
@@ -771,6 +801,435 @@ export function findUnlinkedLiveSessions(
   };
   items.sort((a, b) => score(b) - score(a) || a.title.localeCompare(b.title));
   return items;
+}
+
+const MAX_GRAPH_DEPTH = 8;
+
+export function explicitCardTerminals(workspaces = []) {
+  const out = new Set();
+  for (const ws of workspaces ?? []) {
+    for (const card of ws?.cards ?? []) {
+      for (const tr of card?.tracks ?? []) if (tr?.terminal) out.add(tr.terminal);
+      if (card?.agent?.terminal) out.add(card.agent.terminal);
+    }
+  }
+  return out;
+}
+
+function graphLiveNode(addr, idx, extra = null) {
+  const a = idx.agentByAddr.get(addr);
+  const t = idx.termByAddr.get(addr);
+  const status = normalizeStatus(a?.status ?? t?.status);
+  const name = cleanTitle(
+    a?.pane_name || (a?.tab_name && !/^\d+$/.test(a.tab_name) ? a.tab_name : null) || t?.name || a?.title || t?.template || t?.program?.name,
+    addr,
+  );
+  const program = a?.program?.name ?? t?.program?.name ?? a?.app ?? t?.template ?? null;
+  return {
+    address: addr,
+    name,
+    tool: shortToolName(program || ""),
+    program,
+    machine: machineOf(addr),
+    status,
+    working: status === "working",
+    blocked: status === "blocked" || status === "error",
+    live: Boolean(a || t),
+    hasPane: Boolean(a),
+    since: a?.since ?? t?.since ?? null,
+    children: [],
+    ...(extra ?? {}),
+  };
+}
+
+function graphChildTree(parentAddr, idx, seen, depth = 1, prune = null) {
+  if (depth > MAX_GRAPH_DEPTH) return [];
+  const out = [];
+  for (const k of idx.kidsByParent.get(parentAddr) ?? []) {
+    if (seen.has(k.address)) continue;
+    seen.add(k.address);
+    if (prune && prune.has(k.address)) continue;
+    const node = graphLiveNode(k.address, idx, { parent: parentAddr, depth, kind: "sub" });
+    node.children = graphChildTree(k.address, idx, seen, depth + 1, prune);
+    out.push(node);
+  }
+  return out;
+}
+
+function eachGraphNode(nodes, fn, seen = new Set()) {
+  for (const n of nodes ?? []) {
+    if (!n?.address || seen.has(n.address)) continue;
+    seen.add(n.address);
+    fn(n);
+    eachGraphNode(n.children, fn, seen);
+  }
+}
+
+function anyGraphNode(nodes, pred) {
+  let hit = false;
+  eachGraphNode(nodes, (n) => {
+    if (!hit && pred(n)) hit = true;
+  });
+  return hit;
+}
+
+function trackNodeStatus(track) {
+  const st = String(track?.status || "").toLowerCase();
+  if (st === "done" || st === "merged" || st === "ok") return "done";
+  if (st === "failed" || st === "error") return "error";
+  return "idle";
+}
+
+const EMPTY_STATS = { liveWorkers: 0, linkedCards: 0, gateCount: 0, askCount: 0, unlinkedCount: 0, queuedCount: 0, doneCount: 0 };
+
+const graphMemo = new WeakMap();
+
+export function buildWorkspaceGraph(ws, agentsList = [], terminalsList = [], spacesList = [], opts = {}) {
+  if (!ws || typeof ws !== "object") {
+    return { root: null, branches: [], unlinked: [], queuedCards: [], doneCards: [], stats: { ...EMPTY_STATS } };
+  }
+  const o = opts ?? {};
+  const showAll = Boolean(o.showAllCards);
+  const hideDone = o.hideDone !== false;
+  const explicit = o.explicit ?? null;
+  const hit = graphMemo.get(ws);
+  if (
+    hit &&
+    hit.a === agentsList &&
+    hit.t === terminalsList &&
+    hit.sp === spacesList &&
+    hit.showAll === showAll &&
+    hit.hideDone === hideDone &&
+    hit.ex === explicit
+  ) {
+    return hit.result;
+  }
+  const result = buildWorkspaceGraphUncached(ws, agentsList, terminalsList, spacesList, {
+    showAll,
+    hideDone,
+    explicit: explicit ?? explicitCardTerminals(o.workspaces ?? [ws]),
+  });
+  graphMemo.set(ws, { a: agentsList, t: terminalsList, sp: spacesList, showAll, hideDone, ex: explicit, result });
+  return result;
+}
+
+function buildWorkspaceGraphUncached(ws, agentsList, terminalsList, spacesList, { showAll, hideDone, explicit }) {
+  const idx = liveIndex(agentsList, terminalsList);
+  const spaceById = new Map((spacesList ?? []).filter((s) => s?.id).map((s) => [s.id, s]));
+  const columns = Array.isArray(ws.columns) ? ws.columns : [];
+  const colById = new Map(columns.map((c) => [c.id, c]));
+  const cards = (Array.isArray(ws.cards) ? ws.cards : []).filter((c) => c && typeof c === "object" && c.id);
+  const cardById = new Map(cards.map((c) => [c.id, c]));
+  const mode = orchestrationModeOf(ws);
+
+  const overlapsByCard = new Map();
+  for (const ov of ws.overlaps ?? []) {
+    const ids = Array.isArray(ov?.cards) ? ov.cards : [];
+    for (const id of ids) {
+      const list = overlapsByCard.get(id) ?? [];
+      for (const other of ids) if (other !== id && !list.includes(other)) list.push(other);
+      overlapsByCard.set(id, list);
+    }
+  }
+
+  const wsRoots = [];
+  for (const a of idx.liveAgents) {
+    const t = idx.termByAddr.get(a.address);
+    if (t?.parent && (idx.agentByAddr.has(t.parent) || idx.termByAddr.has(t.parent))) continue;
+    if (agentInWorkspace(a, t, ws, spaceById)) wsRoots.push(a.address);
+  }
+
+  const unreadEvents = Math.max(0, Number(ws.coordinator_unread ?? ws.coord_unread ?? 0) || 0);
+  const coordAddr = String(ws.coordinator_terminal ?? "").trim() || null;
+  let root;
+  if (coordAddr) {
+    const n = graphLiveNode(coordAddr, idx);
+    root = { ...n, kind: "coordinator", label: "Coordinator", title: n.live ? n.name : coordAddr };
+  } else {
+    let best = null;
+    let bestKids = 0;
+    for (const addr of wsRoots) {
+      const kids = (idx.kidsByParent.get(addr) ?? []).length;
+      if (kids > bestKids) {
+        best = addr;
+        bestKids = kids;
+      }
+    }
+    if (best) {
+      const n = graphLiveNode(best, idx);
+      root = { ...n, kind: "detected-lead", label: "Detected lead", title: n.name };
+    } else {
+      root = {
+        address: null,
+        name: ws.name || ws.id,
+        title: ws.name || ws.id,
+        kind: "hub",
+        label: ws.name || ws.id,
+        subtitle: modeMeta(mode).label,
+        live: false,
+        status: "idle",
+        machine: ws.remote_machine || null,
+        hasPane: false,
+        children: [],
+      };
+    }
+  }
+  root.mode = mode;
+  root.modeLabel = modeMeta(mode).label;
+  root.unreadEvents = unreadEvents;
+  const leadAddr = root.address;
+
+  const resolved = cards.map((card, order) => {
+    const col = colById.get(card.col) ?? null;
+    const kind = col?.kind ?? "queue";
+    const isDone = kind === "done";
+    let active = isDone
+      ? null
+      : resolveActiveCardAgent(card, agentsList, terminalsList, { ws, spaces: spacesList, soft: true, exclude: explicit });
+    if (active?.softMatched && active.address === leadAddr) active = null;
+    return { card, col, kind, isDone, order, active };
+  });
+
+  // One live session belongs to one card: explicit tracks first, then soft matches in board order.
+  const claimed = new Set(explicit);
+  for (const r of resolved) {
+    if (r.active?.live && !r.active.softMatched) claimed.add(r.active.address);
+  }
+  for (const r of resolved) {
+    if (!r.active?.softMatched) continue;
+    if (claimed.has(r.active.address)) r.active = null;
+    else claimed.add(r.active.address);
+  }
+
+  const linked = new Set(explicit);
+  const entries = resolved.map((r) => {
+    const { card, col, kind, isDone, order, active } = r;
+    const workers = [];
+    const seenW = new Set();
+    const subSeen = (addr) => new Set([addr, ...(leadAddr ? [leadAddr] : [])]);
+    const pushLive = (addr, extra) => {
+      if (!addr || seenW.has(addr)) return;
+      seenW.add(addr);
+      const node = graphLiveNode(addr, idx, extra);
+      if (node.live) node.children = graphChildTree(addr, idx, subSeen(addr));
+      workers.push(node);
+    };
+
+    const subLead = typeof card.sub_coordinator_terminal === "string" ? card.sub_coordinator_terminal.trim() : "";
+    if (subLead) pushLive(subLead, { kind: "sub-coordinator", label: "Sub-lead" });
+
+    let borrowed = false;
+    for (const tr of orderTracks(card.tracks)) {
+      if (!tr?.terminal) continue;
+      const trackLabel = compactScope(tr.label || tr.repo) || null;
+      let addr = tr.terminal;
+      const liveHere = idx.agentByAddr.has(addr) || idx.termByAddr.has(addr);
+      if (!liveHere && !borrowed && active?.live && !active.softMatched && !seenW.has(active.address)) {
+        addr = active.address;
+        borrowed = true;
+      }
+      if (seenW.has(addr)) continue;
+      pushLive(addr, { kind: "track", trackLabel, trackStatus: tr.status ?? null });
+      const node = workers[workers.length - 1];
+      if (node && !node.live) {
+        node.status = trackNodeStatus(tr);
+        node.working = false;
+        node.blocked = node.status === "error";
+      }
+    }
+    if (active?.live && !seenW.has(active.address)) {
+      pushLive(active.address, {
+        kind: active.softMatched ? "soft" : "matched",
+        softMatched: Boolean(active.softMatched),
+        matchedTicket: active.matchedTicket ?? null,
+      });
+    }
+    if (!isDone) eachGraphNode(workers, (n) => n.live && linked.add(n.address));
+
+    const hold = (typeof card.hold_reason === "string" ? card.hold_reason.trim() : card.hold_reason) || null;
+    const pendingAsks = isDone ? 0 : openAsks(card).length;
+    const pendingDecisions = isDone ? 0 : countPendingDecisions(card);
+    const stale = !isDone && Boolean(card.stale_evidence);
+    const hasHold = !isDone && Boolean(hold);
+    const anyLive = workers.some((w) => w.live);
+    const working = anyGraphNode(workers, (n) => n.live && n.working);
+    const blocked = anyGraphNode(workers, (n) => n.live && n.blocked);
+    const needs = (Array.isArray(card.needs) ? card.needs : []).filter((id) => {
+      const dep = cardById.get(id);
+      return Boolean(dep) && colById.get(dep.col)?.kind !== "done";
+    });
+    const overlaps = isDone ? [] : (overlapsByCard.get(card.id) ?? []);
+    const reported = kind === "active" && !working && hasPoSummary(card);
+
+    let edgeLabel = null;
+    let edgeTone = null;
+    if (pendingAsks > 0 || blocked) [edgeLabel, edgeTone] = ["ask", "red"];
+    else if (hasHold) [edgeLabel, edgeTone] = ["held", "red"];
+    else if (stale) [edgeLabel, edgeTone] = ["stale", "amber"];
+    else if (working) [edgeLabel, edgeTone] = ["working", "working"];
+    else if (kind === "gate") [edgeLabel, edgeTone] = ["gate", "blue"];
+    else if (reported) [edgeLabel, edgeTone] = ["reported", "green"];
+    else if (needs.length && !isDone) [edgeLabel, edgeTone] = [`needs ${needs[0]}`, "muted"];
+
+    const important = kind === "active" || kind === "gate" || anyLive || pendingAsks > 0 || hasHold || stale;
+    let rank = 3;
+    if (isDone) rank = 4;
+    else if (working) rank = 0;
+    else if (pendingAsks > 0 || blocked || hasHold || stale || pendingDecisions > 0 || kind === "gate") rank = 1;
+    else if (kind === "active" || anyLive) rank = 2;
+
+    return {
+      card,
+      col,
+      colKind: kind,
+      order,
+      rank,
+      presentation: formatCardPresentation(card),
+      edgeLabel,
+      edgeTone,
+      workers,
+      childBranches: [],
+      needs,
+      overlaps,
+      pendingAsks,
+      pendingDecisions,
+      hasHold,
+      holdReason: hold,
+      stale,
+      working,
+      blocked,
+      live: anyLive,
+      isDone,
+      placement: isDone ? (hideDone ? "done" : "branch") : important || showAll ? "branch" : "queued",
+    };
+  });
+
+  const byId = new Map(entries.map((e) => [e.card.id, e]));
+  const nestedUnder = (e) => {
+    const pid = typeof e.card.parent_card_id === "string" ? e.card.parent_card_id.trim() : "";
+    if (!pid || pid === e.card.id) return null;
+    const parent = byId.get(pid);
+    if (!parent || parent.placement !== "branch") return null;
+    const seen = new Set([e.card.id]);
+    let cur = parent;
+    while (cur) {
+      if (seen.has(cur.card.id)) return null;
+      seen.add(cur.card.id);
+      const next = typeof cur.card.parent_card_id === "string" ? cur.card.parent_card_id.trim() : "";
+      cur = next ? byId.get(next) : null;
+    }
+    return parent;
+  };
+  const sortBranches = (list) => list.sort((a, b) => a.rank - b.rank || a.order - b.order);
+  const branches = [];
+  for (const e of entries) {
+    if (e.placement !== "branch") continue;
+    const parent = nestedUnder(e);
+    if (parent) parent.childBranches.push(e);
+    else branches.push(e);
+  }
+  sortBranches(branches);
+  for (const e of entries) if (e.childBranches.length > 1) sortBranches(e.childBranches);
+
+  const unlinked = [];
+  const seenU = new Set();
+  const pushUnlinked = (addr) => {
+    if (!addr || addr === leadAddr || linked.has(addr) || seenU.has(addr)) return;
+    seenU.add(addr);
+    const node = graphLiveNode(addr, idx, { kind: "unlinked", unlinked: true });
+    node.children = graphChildTree(addr, idx, new Set([addr, ...(leadAddr ? [leadAddr] : [])]), 1, linked);
+    unlinked.push(node);
+  };
+  if (leadAddr && root.live) {
+    for (const kid of idx.kidsByParent.get(leadAddr) ?? []) pushUnlinked(kid.address);
+  }
+  for (const addr of wsRoots) pushUnlinked(addr);
+  const uScore = (n) => (n.blocked ? 0 : n.working ? 1 : 2);
+  unlinked.sort((a, b) => uScore(a) - uScore(b) || a.name.localeCompare(b.name));
+
+  const liveAddrs = new Set();
+  for (const b of entries) if (b.placement === "branch") eachGraphNode(b.workers, (n) => n.live && liveAddrs.add(n.address));
+  eachGraphNode(unlinked, (n) => n.live && liveAddrs.add(n.address));
+
+  const queuedCards = entries.filter((e) => e.placement === "queued").sort((a, b) => a.order - b.order);
+  const doneCards = entries.filter((e) => e.placement === "done").sort((a, b) => b.order - a.order);
+  const stats = {
+    liveWorkers: liveAddrs.size,
+    linkedCards: entries.filter((e) => e.live && !e.isDone).length,
+    workingCards: entries.filter((e) => e.working && !e.isDone).length,
+    activeCards: entries.filter((e) => e.colKind === "active").length,
+    gateCount: entries.filter((e) => e.colKind === "gate").length,
+    askCount: entries.filter((e) => e.pendingAsks > 0).length,
+    unlinkedCount: unlinked.length,
+    queuedCount: queuedCards.length,
+    doneCount: entries.filter((e) => e.isDone).length,
+  };
+
+  return { root, branches, unlinked, queuedCards, doneCards, stats };
+}
+
+export function buildSwarmTopology(agentsList = [], terminalsList = [], spacesList = [], machinesList = [], workspaces = [], opts = {}) {
+  const { focusCtx = null, useFocusFilter = true, machineScope = "all", hideDoneSubs = false } = opts ?? {};
+  const allWs = Array.isArray(workspaces) ? workspaces : [];
+  const model = buildSwarmModel(agentsList, terminalsList, spacesList, machinesList);
+  const norm = normalizeContext(focusCtx);
+  const ctxFiltered = useFocusFilter && norm.kind !== "all" ? filterSwarmRoots(model.roots, "focus", allWs, norm) : model.roots;
+  const scoped = filterSwarmRoots(ctxFiltered, machineScope);
+
+  const refByAddr = new Map();
+  const leadByAddr = new Map();
+  const explicit = explicitCardTerminals(allWs);
+  const refFor = (ws, card, col, softMatched) => ({
+    wsId: ws.id,
+    wsName: ws.name || ws.id,
+    cardId: card.id,
+    colName: col?.name ?? card.col ?? "",
+    colKind: col?.kind ?? "queue",
+    title: formatCardPresentation(card).cleanTitle || card.id,
+    softMatched,
+  });
+  const pending = [];
+  for (const ws of allWs) {
+    const colById = new Map((ws?.columns ?? []).map((c) => [c.id, c]));
+    if (ws?.coordinator_terminal) leadByAddr.set(ws.coordinator_terminal, { wsId: ws.id, wsName: ws.name || ws.id });
+    for (const card of ws?.cards ?? []) {
+      if (!card?.id) continue;
+      const col = colById.get(card.col) ?? null;
+      for (const tr of card.tracks ?? []) {
+        if (tr?.terminal && !refByAddr.has(tr.terminal)) refByAddr.set(tr.terminal, refFor(ws, card, col, false));
+      }
+      if (card.agent?.terminal && !refByAddr.has(card.agent.terminal)) refByAddr.set(card.agent.terminal, refFor(ws, card, col, false));
+      if (col?.kind !== "done") pending.push({ ws, card, col });
+    }
+  }
+  for (const { ws, card, col } of pending) {
+    const active = resolveActiveCardAgent(card, agentsList, terminalsList, { ws, spaces: spacesList, soft: true, exclude: explicit });
+    if (active?.live && active.address && !refByAddr.has(active.address)) {
+      refByAddr.set(active.address, refFor(ws, card, col, Boolean(active.softMatched)));
+    }
+  }
+
+  let linkedCount = 0;
+  const decorate = (nodes, seen) => {
+    const out = [];
+    for (const n of nodes ?? []) {
+      if (!n?.address || seen.has(n.address)) continue;
+      if (hideDoneSubs && (n.status === "done" || n.status === "idle")) continue;
+      const nextSeen = new Set(seen);
+      nextSeen.add(n.address);
+      const cardRef = refByAddr.get(n.address) ?? null;
+      if (cardRef) linkedCount += 1;
+      out.push({ ...n, cardRef, leadOf: leadByAddr.get(n.address) ?? null, children: decorate(n.children, nextSeen) });
+    }
+    return out;
+  };
+  const roots = scoped.map((r) => {
+    const cardRef = refByAddr.get(r.address) ?? null;
+    if (cardRef) linkedCount += 1;
+    return { ...r, cardRef, leadOf: leadByAddr.get(r.address) ?? null, children: decorate(r.children, new Set([r.address])) };
+  });
+
+  return { roots, allRoots: model.roots, spaces: model.spaces, machines: model.machines, linkedCount };
 }
 
 export function buildNeedsQueue(boardData, ctx = { kind: "all" }, agentsList = [], terminalsList = []) {

@@ -53,7 +53,9 @@ import {
   openAsks,
   isTerminalLive,
   workspaceLiveSessions,
+  buildWorkspaceGraph,
 } from "./store.js";
+import { WorkspaceGraph } from "./graph.js";
 
 const WORKFLOWS = [
   { id: "multi-repo-pr", name: "Multi-repo · PR review", desc: "Worktree per task, cross-model code review, product + lead sign-off" },
@@ -195,7 +197,11 @@ export default class BoardView {
     this.expandedSessionAddrs = new Set();
     this.runTool = "claude";
     this.runMachine = "local";
-    this.viewMode = "board";
+    this.viewMode = p?.viewMode === "graph" || p?.viewMode === "list" ? p.viewMode : "board";
+    this.graphShowAll = Boolean(p?.graphShowAll);
+    this.graphHideDone = true;
+    this.graphQueuedOpen = true;
+    this.graphDoneOpen = false;
     this.stageFilter = null;
     this.liveCtx = { spaces: [], explicit: new Set() };
     this.lanesScroll = null;
@@ -1169,13 +1175,19 @@ export default class BoardView {
     const liveSpaces = spaces() ?? [];
 
     this.syncHerdrSpace(workspaces);
-    const explicit = new Set();
-    for (const w of workspaces) {
-      for (const c of w.cards ?? []) {
-        for (const tr of c.tracks ?? []) if (tr?.terminal) explicit.add(tr.terminal);
-        if (c.agent?.terminal) explicit.add(c.agent.terminal);
+    // Stable identity per board snapshot keeps resolveActiveCardAgent / buildWorkspaceGraph memo hits across renders.
+    if (this.explicitFor !== workspaces || !this.explicitSet) {
+      const next = new Set();
+      for (const w of workspaces) {
+        for (const c of w.cards ?? []) {
+          for (const tr of c.tracks ?? []) if (tr?.terminal) next.add(tr.terminal);
+          if (c.agent?.terminal) next.add(c.agent.terminal);
+        }
       }
+      this.explicitFor = workspaces;
+      this.explicitSet = next;
     }
+    const explicit = this.explicitSet;
     this.liveCtx = { spaces: liveSpaces, explicit };
     const resolved = this.resolveContext(workspaces);
     const needsQueue = buildNeedsQueue(d, resolved.ctx, liveAgents, liveTerms);
@@ -1213,7 +1225,7 @@ export default class BoardView {
           )
           .child(this.renderPipelineStrip(resolved, liveAgents, liveTerms, k, s, cx))
           .child(this.renderBoardBody(workspaces, resolved, liveAgents, liveTerms, unlinkedSessions, k, s, cx))
-          .when(unlinkedSessions.length > 0, (r) =>
+          .when(unlinkedSessions.length > 0 && this.viewMode !== "graph", (r) =>
             r.child(this.renderLiveSessionsTray(workspaces, resolved, unlinkedSessions, k, s, cx)),
           ),
       );
@@ -2973,6 +2985,7 @@ export default class BoardView {
           [
             { id: "board", label: "Board", tooltip: "Columns by stage" },
             { id: "list", label: "List", tooltip: "Rows grouped by stage" },
+            { id: "graph", label: "Graph", tooltip: "Lead, cards and live workers as a tree" },
           ],
           this.viewMode,
           (id, cx) => {
@@ -3024,7 +3037,7 @@ export default class BoardView {
     const allLanes = this.computeLanes(resolved);
     const lanes = this.stageFilter ? allLanes.filter((l) => l.lane.id === this.stageFilter) : allLanes;
 
-    if (this.revealSelected && selectedEntry && this.viewMode !== "list" && this.lanesScroll) {
+    if (this.revealSelected && selectedEntry && this.viewMode === "board" && this.lanesScroll) {
       const idx = lanes.findIndex(({ entries }) =>
         entries.some((e) => e.ws.id === selectedEntry.ws.id && e.card.id === selectedEntry.card.id),
       );
@@ -3049,7 +3062,9 @@ export default class BoardView {
     if (this.lanesScroll) lanesRow = lanesRow.track_scroll(this.lanesScroll);
 
     const main =
-      this.viewMode === "list"
+      this.viewMode === "graph"
+        ? this.renderGraphView(workspaces, resolved, liveAgents, liveTerms, k, s, cx)
+        : this.viewMode === "list"
         ? this.renderListView(lanes, resolved, liveAgents, liveTerms, k, s, cx)
         : lanesRow.children(lanes.map(({ lane, entries }) => this.renderLane(lane, entries, resolved, liveAgents, liveTerms, k, s, cx)));
 
@@ -3067,6 +3082,84 @@ export default class BoardView {
       )
       .when(!editingCol && !planningWs && Boolean(selectedEntry), (row) =>
         row.child(this.renderCardInspector(selectedEntry.ws, selectedEntry.card, liveAgents, liveTerms, unlinkedSessions, k, s, cx)),
+      );
+  }
+
+  graphHandlers(ws, workspaces, resolved, selectedCardId) {
+    return {
+      selectedCardId,
+      onSelectCard: (card, cx) => this.selectCard(ws, card, cx),
+      onFocus: (node) => this.focusLiveSession(node),
+      onPeek: (node) => node?.address && run("terminal.peek", { terminal: node.address }),
+      onLink: (card, node, cx) => this.linkSessionToCard(ws, card, { address: node.address, title: node.name }, cx),
+      onTrack: (node, cx) =>
+        this.promoteSessionToCard({ ...node, title: node.name, matchedWorkspaceId: ws.id }, workspaces, resolved, cx),
+      onLeadSettings: (cx) => {
+        this.openMenu = "more";
+        cx.notify();
+      },
+      onToggleShowAll: (cx) => {
+        this.graphShowAll = !this.graphShowAll;
+        cx.notify();
+      },
+      onToggleDone: (cx) => {
+        this.graphHideDone = !this.graphHideDone;
+        cx.notify();
+      },
+      onToggleQueued: (cx) => {
+        this.graphQueuedOpen = !this.graphQueuedOpen;
+        cx.notify();
+      },
+      onToggleDoneRail: (cx) => {
+        this.graphDoneOpen = !this.graphDoneOpen;
+        cx.notify();
+      },
+    };
+  }
+
+  renderGraphView(workspaces, resolved, liveAgents, liveTerms, k, s, cx) {
+    const { isMulti, list } = resolved;
+    const opts = { showAllCards: this.graphShowAll, hideDone: this.graphHideDone, explicit: this.liveCtx.explicit };
+    const ui = (ws) => ({
+      idPrefix: `bd-graph-${ws.id}`,
+      showAllCards: this.graphShowAll,
+      hideDone: this.graphHideDone,
+      queuedOpen: this.graphQueuedOpen,
+      doneOpen: this.graphDoneOpen,
+      embedded: isMulti,
+    });
+    const selFor = (ws) => (this.selectedCard?.wsId === ws.id ? this.selectedCard.cardId : null);
+    const graphFor = (ws) => buildWorkspaceGraph(ws, liveAgents, liveTerms, this.liveCtx.spaces, opts);
+
+    if (!isMulti && list[0]) {
+      const ws = list[0];
+      return WorkspaceGraph(graphFor(ws), this.graphHandlers(ws, workspaces, resolved, selFor(ws)), ui(ws), k, s);
+    }
+    return v_flex()
+      .id("bd-graph-multi")
+      .flex_1()
+      .min_w(0)
+      .h_full()
+      .min_h(0)
+      .overflow_y_scrollbar()
+      .children(
+        list.map((ws) =>
+          v_flex()
+            .id(`bd-graph-sec-${ws.id}`)
+            .flex_none()
+            .pt(8)
+            .child(
+              h_flex()
+                .flex_none()
+                .h(24)
+                .px(12)
+                .gap(8)
+                .items_center()
+                .child(SquareMark(workspaceColor(ws), 7))
+                .child(div().text_size(TEXT.sm).font_medium().text_color(k.muted).child(ws.name || ws.id)),
+            )
+            .child(WorkspaceGraph(graphFor(ws), this.graphHandlers(ws, workspaces, resolved, selFor(ws)), ui(ws), k, s)),
+        ),
       );
   }
 

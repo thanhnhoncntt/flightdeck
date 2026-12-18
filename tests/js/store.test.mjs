@@ -41,6 +41,9 @@ import {
   openAsks,
   asksNeedingHuman,
   isTerminalLive,
+  buildWorkspaceGraph,
+  buildSwarmTopology,
+  explicitCardTerminals,
 } from "../../app/mods/flightdeck/store.js";
 
 test("buildSwarmModel builds recursive trees for both local and remote sub-sessions", () => {
@@ -1219,4 +1222,200 @@ test("BellEngine.observeBoardGates surfaces worker questions once, merged with a
   assert.equal(r2.changed, true);
   assert.deepEqual(bell.items.map((i) => i.key), ["board:shopms:FD-2"]);
   assert.equal(bell.items[0].askId, null);
+});
+
+function shopmsFixture() {
+  const M = "nhons-macbook-pro";
+  const ws = {
+    id: "shopms",
+    name: "ShopMS",
+    root: "/Users/me/osshop",
+    checkouts: [{ machine: M, root: "/Users/nhon/shopms", local: false, ws_id: "shopms", online: true }],
+    columns: [
+      { id: "todo", name: "To do", kind: "queue" },
+      { id: "doing", name: "Doing", kind: "active" },
+      { id: "review", name: "Review", kind: "gate" },
+      { id: "done", name: "Done", kind: "done" },
+    ],
+    cards: [
+      { id: "FD-1", col: "doing", title: "BL-263/257 app products #305", scopes: ["apps/mobile"] },
+      { id: "FD-2", col: "doing", title: "BL-326/327 partner payouts #312" },
+      { id: "FD-6", col: "review", title: "BL-272 checkout totals #318" },
+      { id: "FD-8", col: "todo", title: "BL-332 refund flow #322" },
+      { id: "FD-10", col: "todo", title: "BL-334 later polish" },
+      { id: "FD-11", col: "todo", title: "BL-340 asked something", asks: [{ id: "a1", question: "Which API?", created_at_ms: 1 }] },
+      { id: "FD-3", col: "done", title: "BL-200 shipped" },
+    ],
+  };
+  const spaces = [{ id: `${M}/s1`, name: "shopms", folder: "/Users/nhon/shopms", machine: M }];
+  const agents = [{ address: `${M}/t112`, space: `${M}/s1`, tab_name: "Claude Code", status: "working", program: { name: "claude" } }];
+  const kid = (n, name, status = "working") => ({ address: `${M}/t${n}`, parent: `${M}/t112`, state: "live", name, status, program: { name: "agy" } });
+  const terminals = [
+    { address: `${M}/t112`, state: "live", space: `${M}/s1` },
+    kid(201, "agy-bl263b-r"),
+    kid(202, "agy-rev326-r"),
+    kid(203, "agy-bl272b-r", "idle"),
+    kid(204, "agy-bl332-r"),
+    kid(205, "agy-bl337"),
+    kid(206, "agy-bl339", "blocked"),
+    { address: `${M}/t301`, parent: `${M}/t201`, state: "live", name: "verifier", status: "working" },
+  ];
+  return { M, ws, spaces, agents, terminals };
+}
+
+test("soft-matching maps real lead-spawned worker names (agy-bl263b-r, agy-rev326-r, ...) onto their BL tickets", () => {
+  const { M, ws, spaces, agents, terminals } = shopmsFixture();
+  const at = (id) => resolveActiveCardAgent(ws.cards.find((c) => c.id === id), agents, terminals, { ws, spaces });
+  assert.equal(at("FD-1").address, `${M}/t201`);
+  assert.equal(at("FD-1").matchedTicket, "BL-263");
+  assert.equal(at("FD-1").softMatched, true);
+  assert.equal(at("FD-1").subCount, 1, "verifier under agy-bl263b-r counts as its sub-session");
+  assert.equal(at("FD-2").address, `${M}/t202`, "rev326 matches BL-326");
+  assert.equal(at("FD-2").matchedTicket, "BL-326");
+  assert.equal(at("FD-6").address, `${M}/t203`);
+  assert.equal(at("FD-8").address, `${M}/t204`);
+  assert.equal(at("FD-10"), null, "BL-334 has no worker");
+
+  assert.ok(extractTicketTokens("BL-263/257 x").some((t) => t.re1.test("agy-bl263b-r")));
+  assert.ok(!extractTicketTokens("BL-26 x")[0].re1.test("agy-bl263b-r"), "BL-26 must not prefix-match bl263");
+
+  const other = [{ id: "x", name: "other", folder: "/elsewhere", machine: M }];
+  const agentsElsewhere = [{ ...agents[0], space: "x" }];
+  assert.equal(
+    resolveActiveCardAgent({ id: "FD-1", title: "BL-263 x" }, agentsElsewhere, terminals, { ws, spaces: other }),
+    null,
+    "children of a lead in another workspace are never claimed",
+  );
+  assert.equal(
+    resolveActiveCardAgent({ id: "FD-1", title: "BL-263 x" }, agents, terminals, { ws, spaces, exclude: new Set([`${M}/t112`]) }),
+    null,
+    "subtree of an explicitly linked session is never soft-claimed",
+  );
+});
+
+test("buildWorkspaceGraph detects the live parent lead, branches matched workers per card and lists unlinked children", () => {
+  const { M, ws, spaces, agents, terminals } = shopmsFixture();
+  const g = buildWorkspaceGraph(ws, agents, terminals, spaces);
+  assert.equal(g.root.kind, "detected-lead");
+  assert.equal(g.root.label, "Detected lead");
+  assert.equal(g.root.address, `${M}/t112`);
+  assert.equal(g.root.live, true);
+
+  const ids = g.branches.map((b) => b.card.id);
+  assert.deepEqual(ids.slice(0, 3).sort(), ["FD-1", "FD-2", "FD-8"], "live-working branches first");
+  assert.ok(ids.includes("FD-6") && ids.includes("FD-11"));
+  assert.ok(!ids.includes("FD-10") && !ids.includes("FD-3"));
+  assert.ok(ids.indexOf("FD-11") < ids.indexOf("FD-6") || ids.indexOf("FD-6") < 6);
+
+  const fd1 = g.branches.find((b) => b.card.id === "FD-1");
+  assert.equal(fd1.workers.length, 1);
+  assert.equal(fd1.workers[0].name, "agy-bl263b-r");
+  assert.equal(fd1.workers[0].softMatched, true);
+  assert.equal(fd1.workers[0].children[0].name, "verifier");
+  assert.equal(fd1.edgeLabel, "working");
+  assert.equal(g.branches.find((b) => b.card.id === "FD-6").edgeLabel, "gate");
+  assert.equal(g.branches.find((b) => b.card.id === "FD-11").edgeLabel, "ask");
+
+  assert.deepEqual(g.unlinked.map((u) => u.name), ["agy-bl339", "agy-bl337"], "blocked unlinked first");
+  assert.ok(g.unlinked.every((u) => u.unlinked && u.address !== `${M}/t112`));
+  assert.deepEqual(g.queuedCards.map((e) => e.card.id), ["FD-10"]);
+  assert.deepEqual(g.doneCards.map((e) => e.card.id), ["FD-3"]);
+  assert.equal(g.stats.liveWorkers, 7);
+  assert.equal(g.stats.linkedCards, 4);
+  assert.equal(g.stats.gateCount, 1);
+  assert.equal(g.stats.askCount, 1);
+  assert.equal(g.stats.unlinkedCount, 2);
+  assert.equal(g.stats.queuedCount, 1);
+  assert.equal(g.stats.doneCount, 1);
+
+  assert.equal(buildWorkspaceGraph(ws, agents, terminals, spaces), g, "memoized per live snapshot");
+
+  const all = buildWorkspaceGraph(ws, agents, terminals, spaces, { showAllCards: true, hideDone: false });
+  assert.ok(all.branches.some((b) => b.card.id === "FD-10"));
+  assert.equal(all.branches[all.branches.length - 1].card.id, "FD-3", "done branches last");
+  assert.equal(all.queuedCards.length, 0);
+  assert.equal(all.doneCards.length, 0);
+});
+
+test("buildWorkspaceGraph promotes coordinator_terminal, honours explicit tracks and stays cycle-safe", () => {
+  const { M, ws, spaces, agents, terminals } = shopmsFixture();
+  const coordWs = {
+    ...ws,
+    orchestration_mode: "coordinator",
+    coordinator_terminal: `${M}/t112`,
+    cards: ws.cards.map((c) => (c.id === "FD-10" ? { ...c, col: "doing", tracks: [{ label: "apps/web", terminal: `${M}/t205` }] } : c)),
+  };
+  const g = buildWorkspaceGraph(coordWs, agents, terminals, spaces);
+  assert.equal(g.root.kind, "coordinator");
+  assert.equal(g.root.mode, "coordinator");
+  assert.equal(g.root.live, true);
+  const fd10 = g.branches.find((b) => b.card.id === "FD-10");
+  assert.equal(fd10.workers[0].address, `${M}/t205`);
+  assert.equal(fd10.workers[0].kind, "track");
+  assert.equal(fd10.workers[0].trackLabel, "web");
+  assert.deepEqual(g.unlinked.map((u) => u.name), ["agy-bl339"]);
+
+  const offline = buildWorkspaceGraph({ ...coordWs, coordinator_terminal: "gone/t9" }, agents, terminals, spaces);
+  assert.equal(offline.root.kind, "coordinator");
+  assert.equal(offline.root.live, false);
+
+  const hub = buildWorkspaceGraph({ ...ws, id: "empty", cards: [] }, [], [], []);
+  assert.equal(hub.root.kind, "hub");
+  assert.equal(hub.root.label, "ShopMS");
+  assert.equal(hub.root.subtitle, "Observer");
+
+  const cyclic = [
+    { address: "a", state: "live", parent: "b", name: "BL-500 a", status: "working" },
+    { address: "b", state: "live", parent: "a", name: "b", status: "working" },
+  ];
+  const cg = buildWorkspaceGraph(
+    { id: "c", name: "C", columns: [{ id: "x", kind: "active" }], cards: [{ id: "C-1", col: "x", title: "BL-500 loop", tracks: [{ terminal: "a" }] }] },
+    [],
+    cyclic,
+    [],
+  );
+  assert.equal(cg.branches[0].workers[0].children.length, 1);
+  assert.equal(cg.branches[0].workers[0].children[0].children.length, 0, "cycle a->b->a terminates");
+
+  const nested = buildWorkspaceGraph(
+    {
+      ...ws,
+      cards: [
+        { id: "P-1", col: "doing", title: "parent" },
+        { id: "P-2", col: "doing", title: "child", parent_card_id: "P-1" },
+        { id: "P-3", col: "doing", title: "loop a", parent_card_id: "P-4" },
+        { id: "P-4", col: "doing", title: "loop b", parent_card_id: "P-3" },
+      ],
+    },
+    [],
+    [],
+    [],
+  );
+  assert.deepEqual(nested.branches.find((b) => b.card.id === "P-1").childBranches.map((b) => b.card.id), ["P-2"]);
+  assert.ok(nested.branches.some((b) => b.card.id === "P-3") && nested.branches.some((b) => b.card.id === "P-4"), "parent cycles stay top-level");
+});
+
+test("buildSwarmTopology attaches linked and soft-matched board cards onto swarm nodes", () => {
+  const { M, ws, spaces, agents, terminals } = shopmsFixture();
+  const wsLinked = { ...ws, coordinator_terminal: `${M}/t112`, cards: [...ws.cards, { id: "FD-12", col: "doing", title: "manual", tracks: [{ terminal: `${M}/t206` }] }] };
+  const topo = buildSwarmTopology(agents, terminals, spaces, [], [wsLinked], { focusCtx: { kind: "all" } });
+  assert.equal(topo.roots.length, 1);
+  const lead = topo.roots[0];
+  assert.deepEqual(lead.leadOf, { wsId: "shopms", wsName: "ShopMS" });
+  assert.equal(lead.cardRef, null);
+  const byName = new Map(lead.children.map((c) => [c.title, c]));
+  assert.equal(byName.get("agy-bl263b-r").cardRef.cardId, "FD-1");
+  assert.equal(byName.get("agy-bl263b-r").cardRef.softMatched, true);
+  assert.equal(byName.get("agy-bl263b-r").cardRef.colName, "Doing");
+  assert.equal(byName.get("agy-rev326-r").cardRef.cardId, "FD-2");
+  assert.equal(byName.get("agy-bl339").cardRef.cardId, "FD-12");
+  assert.equal(byName.get("agy-bl339").cardRef.softMatched, false);
+  assert.equal(byName.get("agy-bl337").cardRef, null);
+  assert.equal(topo.linkedCount, 5);
+  assert.deepEqual([...explicitCardTerminals([wsLinked])], [`${M}/t206`]);
+
+  const hidden = buildSwarmTopology(agents, terminals, spaces, [], [wsLinked], { hideDoneSubs: true });
+  assert.ok(!hidden.roots[0].children.some((c) => c.title === "agy-bl272b-r"), "idle subs hidden");
+  const scoped = buildSwarmTopology(agents, terminals, spaces, [], [wsLinked], { machineScope: "machine:local" });
+  assert.equal(scoped.roots.length, 0);
 });
