@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::board::autopilot::HcDispatchExecutor;
+use crate::board::autopilot::{CoordinatorMessenger, HcCoordinatorMessenger, HcDispatchExecutor};
 use crate::board::{
-    self, Actor, BatchCardInput, BoardStore, Card, ColumnDef, EvidenceBadge, ProjectPatch,
-    WorkerReport,
+    self, Actor, BatchCardInput, BoardStore, Card, ColumnDef, EvidenceBadge, OrchestrationMode,
+    ProjectPatch, WorkerReport,
 };
 use crate::machine::{self, MachineConfig};
 use crate::paths;
@@ -404,6 +404,9 @@ fn validate_remote_text(raw: &str, label: &str) -> Result<String, String> {
 
 fn validate_remote_terminal(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
+    if trimmed.contains('/') {
+        return board::validate_terminal_addr(trimmed);
+    }
     if trimmed.is_empty()
         || trimmed.starts_with('-')
         || trimmed == "."
@@ -831,6 +834,158 @@ fn build_remote_delete_args(
         safe_card,
         format!("--actor={}", actor_str(actor)),
     ])
+}
+
+fn build_remote_mode_args(
+    remote_ws_id: &str,
+    mode: OrchestrationMode,
+    coordinator_terminal: Option<Option<&str>>,
+    actor: Actor,
+) -> Result<Vec<String>, String> {
+    let mut cli = vec![
+        "mode".into(),
+        remote_ws_id.to_string(),
+        mode.as_str().to_string(),
+    ];
+    match coordinator_terminal {
+        Some(Some(term)) => {
+            cli.push(format!(
+                "--coordinator={}",
+                board::validate_terminal_addr(term)?
+            ));
+        }
+        Some(None) => {
+            cli.push("--clear-coordinator".into());
+        }
+        None => {}
+    }
+    cli.push(format!("--actor={}", actor_str(actor)));
+    Ok(cli)
+}
+
+fn build_remote_spawn_coordinator_args(
+    remote_ws_id: &str,
+    tool: Option<&str>,
+    machine_opt: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let mut cli = vec!["spawn-coordinator".into(), remote_ws_id.to_string()];
+    if let Some(t) = tool.map(str::trim).filter(|x| !x.is_empty()) {
+        cli.push(format!("--tool={}", validate_cli_id(t, "tool")?));
+    }
+    if let Some(m) = machine_opt.map(str::trim).filter(|x| !x.is_empty()) {
+        cli.push(format!("--machine={}", machine::validate_machine_name(m)?));
+    }
+    Ok(cli)
+}
+
+fn build_remote_ask_args(
+    remote_ws_id: &str,
+    card_id: &str,
+    question: &str,
+    from_terminal: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let safe_card = validate_cli_id(card_id, "card_id")?;
+    let safe_question = validate_remote_text(question, "question")?;
+    let mut cli = vec![
+        "ask".into(),
+        remote_ws_id.to_string(),
+        safe_card,
+        safe_question,
+    ];
+    if let Some(term) = from_terminal.map(str::trim).filter(|x| !x.is_empty()) {
+        cli.push(format!("--from={}", board::validate_terminal_addr(term)?));
+    }
+    Ok(cli)
+}
+
+fn build_remote_reply_args(
+    remote_ws_id: &str,
+    card_id: &str,
+    ask_id: &str,
+    answer: &str,
+    escalate_po: bool,
+) -> Result<Vec<String>, String> {
+    let safe_card = validate_cli_id(card_id, "card_id")?;
+    let safe_ask = validate_cli_id(ask_id, "ask_id")?;
+    let mut cli = vec![
+        "reply".into(),
+        remote_ws_id.to_string(),
+        safe_card,
+        safe_ask,
+    ];
+    let trimmed = answer.trim();
+    if !trimmed.is_empty() {
+        cli.push(validate_remote_text(trimmed, "answer")?);
+    } else if !escalate_po {
+        return Err("answer must not be empty".into());
+    }
+    if escalate_po {
+        cli.push("--escalate".into());
+    }
+    Ok(cli)
+}
+
+fn build_remote_followup_args(
+    remote_ws_id: &str,
+    card_id: &str,
+    feedback: &str,
+    actor: Actor,
+) -> Result<Vec<String>, String> {
+    let safe_card = validate_cli_id(card_id, "card_id")?;
+    let safe_feedback = validate_remote_text(feedback, "feedback")?;
+    Ok(vec![
+        "followup".into(),
+        remote_ws_id.to_string(),
+        safe_card,
+        safe_feedback,
+        format!("--actor={}", actor_str(actor)),
+    ])
+}
+
+fn workspace_manifest(board: &BoardStore, local_ws_id: &str) -> Option<board::ProjectManifest> {
+    let (_, local_root) = board.local_checkout_for_ws(local_ws_id)?;
+    let text = std::fs::read_to_string(local_root.join(".flightdeck/project.json")).ok()?;
+    serde_json::from_str::<board::ProjectManifest>(&text).ok()
+}
+
+fn send_to_worker_terminal(
+    board: &BoardStore,
+    local_ws_id: &str,
+    terminal: &str,
+    text: &str,
+) -> Result<(), String> {
+    let safe_term = board::validate_terminal_addr(terminal)?;
+    let machine_cfg = machine::load_machine_from(board.machine_path());
+    let target_machine = workspace_manifest(board, local_ws_id)
+        .and_then(|m| m.autopilot_machine)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let messenger = HcCoordinatorMessenger::from_machine(&machine_cfg);
+    messenger.send_message(target_machine.as_deref(), &safe_term, text)
+}
+
+fn spawn_coord_wake(board: &Arc<BoardStore>, local_ws_id: &str) {
+    let Some(manifest) = workspace_manifest(board, local_ws_id) else {
+        return;
+    };
+    if board::effective_orchestration_mode(&manifest) != OrchestrationMode::Coordinator {
+        return;
+    }
+    if manifest
+        .coordinator_terminal
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        return;
+    }
+    let bg_board = Arc::clone(board);
+    let ws = local_ws_id.to_string();
+    std::thread::spawn(move || {
+        let cfg = machine::load_machine_from(bg_board.machine_path());
+        let messenger = HcCoordinatorMessenger::from_machine(&cfg);
+        let _ = bg_board.flush_coord_inbox(&ws, &messenger);
+    });
 }
 
 fn spawn_remote_refresh(board: &Arc<BoardStore>) {
@@ -1328,6 +1483,7 @@ fn dispatch_act(
                     has_state_repo,
                 } => match board.report_worker_result(&local_ws, &card_id, report) {
                     Ok(card) => {
+                        spawn_coord_wake(board, &local_ws);
                         if has_state_repo {
                             spawn_state_sync(board, &local_ws, false);
                         }
@@ -1339,6 +1495,374 @@ fn dispatch_act(
                             "note": format!("Reported {} for {} -> {}", verdict.trim(), card.id, card.col),
                         })
                     }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
+            }
+        }
+        "board.set_mode" => {
+            let ws_id = s("workspace_id");
+            let mode = match OrchestrationMode::parse(&s("mode")) {
+                Ok(m) => m,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let actor = match parse_actor_arg(args) {
+                Ok(a) => a,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            let coord_opt: Option<Option<String>> =
+                if args["clear_coordinator"].as_bool() == Some(true) {
+                    Some(None)
+                } else if let Some(val) = args.get("coordinator_terminal") {
+                    match val {
+                        Value::Null => Some(None),
+                        Value::String(raw) if raw.trim().is_empty() => Some(None),
+                        Value::String(raw) => match board::validate_terminal_addr(raw) {
+                            Ok(valid) => Some(Some(valid)),
+                            Err(e) => return json!({"ok": false, "error": e}),
+                        },
+                        other => {
+                            return json!({
+                                "ok": false,
+                                "error": format!("invalid coordinator_terminal {other}")
+                            });
+                        }
+                    }
+                } else {
+                    None
+                };
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    if actor != Actor::Human {
+                        return json!({
+                            "ok": false,
+                            "error": "orchestration_mode can only be changed by a human"
+                        });
+                    }
+                    let coord_ref = coord_opt.as_ref().map(|o| o.as_deref());
+                    let cli = match build_remote_mode_args(&remote_ws_id, mode, coord_ref, actor) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, true)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => {
+                    match board.set_orchestration_mode(&local_ws, mode, coord_opt.clone(), actor) {
+                        Ok(manifest) => {
+                            if has_state_repo {
+                                spawn_state_sync(board, &local_ws, true);
+                            } else if let Some((peer_machine, peer_ws_id)) =
+                                remote_autopilot_peer(board, &local_ws)
+                            {
+                                let coord_ref = coord_opt.as_ref().map(|o| o.as_deref());
+                                if let Ok(cli) =
+                                    build_remote_mode_args(&peer_ws_id, mode, coord_ref, actor)
+                                {
+                                    std::thread::spawn(move || {
+                                        let _ = board::remote_board::proxy_remote_board_cli(
+                                            &peer_machine,
+                                            &cli,
+                                        );
+                                    });
+                                }
+                            }
+                            let eff_mode = board::effective_orchestration_mode(&manifest);
+                            let note = match eff_mode {
+                                OrchestrationMode::Observer => {
+                                    format!("Mode: Observer for {}", manifest.name)
+                                }
+                                OrchestrationMode::Coordinator => {
+                                    if let Some(ref term) = manifest.coordinator_terminal {
+                                        format!("Mode: Coordinator ({term}) for {}", manifest.name)
+                                    } else {
+                                        format!("Mode: Coordinator for {}", manifest.name)
+                                    }
+                                }
+                                OrchestrationMode::Autopilot => {
+                                    format!("Mode: Autopilot for {}", manifest.name)
+                                }
+                            };
+                            json!({
+                                "ok": true,
+                                "mode": eff_mode.as_str(),
+                                "orchestration_mode": eff_mode.as_str(),
+                                "autopilot": manifest.autopilot,
+                                "coordinator_terminal": manifest.coordinator_terminal,
+                                "manifest": manifest,
+                                "note": note,
+                            })
+                        }
+                        Err(e) => json!({"ok": false, "error": e}),
+                    }
+                }
+            }
+        }
+        "board.spawn_coordinator" => {
+            let ws_id = s("workspace_id");
+            let tool = args["tool"]
+                .as_str()
+                .map(str::trim)
+                .filter(|x| !x.is_empty());
+            let requested_machine = args["machine"]
+                .as_str()
+                .map(str::trim)
+                .filter(|x| !x.is_empty());
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = match build_remote_spawn_coordinator_args(
+                        &remote_ws_id,
+                        tool,
+                        requested_machine,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, false)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws, ..
+                } => match board.spawn_coordinator_plan(&local_ws, tool, requested_machine) {
+                    Ok(plan) => {
+                        let tool_name = plan
+                            .argv
+                            .first()
+                            .map(String::as_str)
+                            .unwrap_or("coordinator");
+                        json!({
+                            "ok": true,
+                            "plan": &plan,
+                            "run": &plan,
+                            "note": format!("Prepared {tool_name} lead on {}", plan.machine),
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
+            }
+        }
+        "board.ask" => {
+            let ws_id = s("workspace_id");
+            let card_id = s("card_id");
+            let question = s("question");
+            let from_terminal = args["from_terminal"]
+                .as_str()
+                .map(str::trim)
+                .filter(|x| !x.is_empty());
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = match build_remote_ask_args(
+                        &remote_ws_id,
+                        &card_id,
+                        &question,
+                        from_terminal,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, true)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.ask_coordinator(&local_ws, &card_id, &question, from_terminal) {
+                    Ok(ask) => {
+                        spawn_coord_wake(board, &local_ws);
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        json!({
+                            "ok": true,
+                            "ask_id": ask.id,
+                            "ask": ask,
+                            "card_id": card_id,
+                            "note": format!("Recorded question {} on {}", ask.id, card_id),
+                        })
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
+            }
+        }
+        "board.reply" => {
+            let ws_id = s("workspace_id");
+            let card_id = s("card_id");
+            let ask_id = s("ask_id");
+            let answer = args["answer"].as_str().unwrap_or("");
+            let escalate_po = args["escalate_po"].as_bool().unwrap_or(false);
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = match build_remote_reply_args(
+                        &remote_ws_id,
+                        &card_id,
+                        &ask_id,
+                        answer,
+                        escalate_po,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => return json!({"ok": false, "error": e}),
+                    };
+                    proxy_remote_action(board, &machine, &cli, true)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.reply_worker(&local_ws, &card_id, &ask_id, answer, escalate_po) {
+                    Ok((card, terminal_opt)) => {
+                        let msg_body = if answer.trim().is_empty() {
+                            "Escalated to PO for decision"
+                        } else {
+                            answer.trim()
+                        };
+                        let mut delivered = false;
+                        let mut delivery_error: Option<String> = None;
+                        if let Some(ref term) = terminal_opt {
+                            let msg = format!(
+                                "[flightdeck] Reply ({}/{}): {msg_body}",
+                                card.id,
+                                ask_id.trim()
+                            );
+                            match send_to_worker_terminal(board, &local_ws, term, &msg) {
+                                Ok(()) => delivered = true,
+                                Err(e) => delivery_error = Some(e),
+                            }
+                        }
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        let note = if escalate_po {
+                            format!("Escalated {} on {} to PO", ask_id.trim(), card.id)
+                        } else if let Some(ref term) = terminal_opt {
+                            if delivered {
+                                format!("Replied to {} ({term})", card.id)
+                            } else {
+                                format!("Recorded reply for {} (could not reach {term})", card.id)
+                            }
+                        } else {
+                            format!("Recorded reply for {}", card.id)
+                        };
+                        let mut out = json!({
+                            "ok": true,
+                            "card_id": card.id,
+                            "card": card,
+                            "terminal": terminal_opt,
+                            "delivered": delivered,
+                            "note": note,
+                        });
+                        if let Some(err) = delivery_error
+                            && let Some(obj) = out.as_object_mut()
+                        {
+                            obj.insert("delivery_error".into(), json!(err));
+                        }
+                        out
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
+            }
+        }
+        "board.followup" => {
+            let ws_id = s("workspace_id");
+            let card_id = s("card_id");
+            let feedback = s("feedback");
+            let actor = match parse_actor_arg(args) {
+                Ok(a) => a,
+                Err(e) => return json!({"ok": false, "error": e}),
+            };
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli =
+                        match build_remote_followup_args(&remote_ws_id, &card_id, &feedback, actor)
+                        {
+                            Ok(c) => c,
+                            Err(e) => return json!({"ok": false, "error": e}),
+                        };
+                    proxy_remote_action(board, &machine, &cli, true)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws,
+                    has_state_repo,
+                } => match board.followup_worker(&local_ws, &card_id, &feedback, actor) {
+                    Ok((card, terminal_opt)) => {
+                        let mut delivered = false;
+                        let mut delivery_error: Option<String> = None;
+                        if let Some(ref term) = terminal_opt {
+                            let msg = format!(
+                                "[flightdeck] Follow-up ({}): {}",
+                                card.id,
+                                feedback.trim()
+                            );
+                            match send_to_worker_terminal(board, &local_ws, term, &msg) {
+                                Ok(()) => delivered = true,
+                                Err(e) => delivery_error = Some(e),
+                            }
+                        }
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, false);
+                        }
+                        let note = if let Some(ref hold) = card.hold_reason {
+                            format!("Held {} ({hold})", card.id)
+                        } else if let Some(ref term) = terminal_opt {
+                            if delivered {
+                                format!("Sent follow-up for {} to {term}", card.id)
+                            } else {
+                                format!(
+                                    "Recorded follow-up for {} (could not reach {term})",
+                                    card.id
+                                )
+                            }
+                        } else {
+                            format!("Recorded follow-up for {} (no linked terminal)", card.id)
+                        };
+                        let mut out = json!({
+                            "ok": true,
+                            "card_id": card.id,
+                            "card": card,
+                            "terminal": terminal_opt,
+                            "delivered": delivered,
+                            "note": note,
+                        });
+                        if let Some(err) = delivery_error
+                            && let Some(obj) = out.as_object_mut()
+                        {
+                            obj.insert("delivery_error".into(), json!(err));
+                        }
+                        out
+                    }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
+            }
+        }
+        "board.inbox" => {
+            let ws_id = s("workspace_id");
+            match resolve_mutation_target(board, &ws_id) {
+                MutationTarget::Remote {
+                    machine,
+                    remote_ws_id,
+                } => {
+                    let cli = vec!["inbox".into(), remote_ws_id];
+                    proxy_remote_action(board, &machine, &cli, false)
+                }
+                MutationTarget::Local {
+                    ws_id: local_ws, ..
+                } => match board.list_coord_inbox(&local_ws) {
+                    Ok(events) => json!({
+                        "ok": true,
+                        "events": events,
+                    }),
                     Err(e) => json!({"ok": false, "error": e}),
                 },
             }
@@ -1368,45 +1892,42 @@ fn dispatch_act(
                 MutationTarget::Local {
                     ws_id: local_ws,
                     has_state_repo,
-                } => {
-                    let patch = ProjectPatch {
-                        autopilot: Some(enabled),
-                        ..Default::default()
-                    };
-                    match board.patch_project(&local_ws, patch, false, actor) {
-                        Ok(manifest) => {
-                            if has_state_repo {
-                                spawn_state_sync(board, &local_ws, true);
-                            } else if let Some((peer_machine, peer_ws_id)) =
-                                remote_autopilot_peer(board, &local_ws)
-                            {
-                                let cli = vec![
-                                    "autopilot".into(),
-                                    peer_ws_id,
-                                    if enabled { "on" } else { "off" }.into(),
-                                    format!("--actor={}", actor_str(actor)),
-                                ];
-                                std::thread::spawn(move || {
-                                    let _ = board::remote_board::proxy_remote_board_cli(
-                                        &peer_machine,
-                                        &cli,
-                                    );
-                                });
-                            }
-                            json!({
-                                "ok": true,
-                                "autopilot": manifest.autopilot,
-                                "manifest": manifest,
-                                "note": format!(
-                                    "Autopilot {} for {}",
-                                    if manifest.autopilot { "ON" } else { "OFF" },
-                                    manifest.name
-                                ),
-                            })
+                } => match board.set_autopilot(&local_ws, enabled, actor) {
+                    Ok(manifest) => {
+                        if has_state_repo {
+                            spawn_state_sync(board, &local_ws, true);
+                        } else if let Some((peer_machine, peer_ws_id)) =
+                            remote_autopilot_peer(board, &local_ws)
+                        {
+                            let cli = vec![
+                                "autopilot".into(),
+                                peer_ws_id,
+                                if enabled { "on" } else { "off" }.into(),
+                                format!("--actor={}", actor_str(actor)),
+                            ];
+                            std::thread::spawn(move || {
+                                let _ = board::remote_board::proxy_remote_board_cli(
+                                    &peer_machine,
+                                    &cli,
+                                );
+                            });
                         }
-                        Err(e) => json!({"ok": false, "error": e}),
+                        let eff_mode = board::effective_orchestration_mode(&manifest);
+                        json!({
+                            "ok": true,
+                            "mode": eff_mode.as_str(),
+                            "orchestration_mode": eff_mode.as_str(),
+                            "autopilot": manifest.autopilot,
+                            "manifest": manifest,
+                            "note": format!(
+                                "Autopilot {} for {}",
+                                if manifest.autopilot { "ON" } else { "OFF" },
+                                manifest.name
+                            ),
+                        })
                     }
-                }
+                    Err(e) => json!({"ok": false, "error": e}),
+                },
             }
         }
         "board.autopilot_tick" => {
@@ -1459,7 +1980,8 @@ fn dispatch_act(
             };
             let cfg = machine::load_machine_from(board.machine_path());
             let executor = HcDispatchExecutor::from_machine(&cfg);
-            match board.autopilot_tick(local_ws_owned.as_deref(), dry_run, &executor) {
+            match board.autopilot_tick_with_executor(local_ws_owned.as_deref(), dry_run, &executor)
+            {
                 Ok(plans) => {
                     let total_dispatches: usize = plans.iter().map(|p| p.dispatches.len()).sum();
                     let total_timeouts: usize = plans.iter().map(|p| p.timeouts.len()).sum();
@@ -4264,6 +4786,417 @@ mod tests {
             (
                 "board.report_result",
                 json!({"workspace_id": "shopms-remote", "card_id": "BL-1", "verdict": "pass", "summary": "--help"}),
+            ),
+        ] {
+            let resp = dispatch(
+                &runner,
+                &board,
+                &json!({"op": "act", "action": action, "args": args}),
+            );
+            assert_eq!(
+                resp["ok"], false,
+                "expected injection rejection for {action}: {resp}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dispatch_v06_modes_ask_reply_followup_spawn_and_remote_injection() {
+        let root = temp_dir("v06-coord");
+        let ws_dir = root.join("shopms");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let (runner, board, _notifier) = test_hub(&root);
+
+        assert_eq!(
+            dispatch(
+                &runner,
+                &board,
+                &json!({
+                    "op": "act",
+                    "action": "board.init",
+                    "args": {
+                        "dir": ws_dir.to_string_lossy(),
+                        "preset": "shared-trunk",
+                        "name": "ShopMS"
+                    }
+                }),
+            )["ok"],
+            true
+        );
+
+        // Agent cannot change orchestration mode (human-only).
+        let agent_mode = dispatch(
+            &runner,
+            &board,
+            &json!({
+                "op": "act",
+                "action": "board.set_mode",
+                "args": {
+                    "workspace_id": "shopms",
+                    "mode": "coordinator",
+                    "coordinator_terminal": "nhons-macbook-pro/t112",
+                    "actor": "agent"
+                }
+            }),
+        );
+        assert_eq!(agent_mode["ok"], false);
+
+        // Human switches to Coordinator + attaches terminal.
+        let coord_mode = dispatch(
+            &runner,
+            &board,
+            &json!({
+                "op": "act",
+                "action": "board.set_mode",
+                "args": {
+                    "workspace_id": "shopms",
+                    "mode": "coordinator",
+                    "coordinator_terminal": "nhons-macbook-pro/t112"
+                }
+            }),
+        );
+        assert_eq!(coord_mode["ok"], true, "set_mode failed: {coord_mode}");
+        assert_eq!(coord_mode["mode"], "coordinator");
+        assert_eq!(coord_mode["autopilot"], true);
+        assert_eq!(coord_mode["coordinator_terminal"], "nhons-macbook-pro/t112");
+
+        // Switching to autopilot preserves coordinator_terminal unless cleared.
+        let ap_mode = dispatch(
+            &runner,
+            &board,
+            &json!({
+                "op": "act",
+                "action": "board.set_mode",
+                "args": {
+                    "workspace_id": "shopms",
+                    "mode": "autopilot"
+                }
+            }),
+        );
+        assert_eq!(ap_mode["ok"], true);
+        assert_eq!(ap_mode["mode"], "autopilot");
+        assert_eq!(ap_mode["coordinator_terminal"], "nhons-macbook-pro/t112");
+
+        // Clear coordinator terminal and switch back to Coordinator without terminal.
+        let cleared_mode = dispatch(
+            &runner,
+            &board,
+            &json!({
+                "op": "act",
+                "action": "board.set_mode",
+                "args": {
+                    "workspace_id": "shopms",
+                    "mode": "coordinator",
+                    "clear_coordinator": true
+                }
+            }),
+        );
+        assert_eq!(cleared_mode["ok"], true);
+        assert!(cleared_mode["coordinator_terminal"].is_null());
+
+        // Set autopilot_machine and verify spawn_coordinator defaults machine to it.
+        assert_eq!(
+            dispatch(
+                &runner,
+                &board,
+                &json!({
+                    "op": "act",
+                    "action": "board.patch_project",
+                    "args": {
+                        "workspace_id": "shopms",
+                        "patch": {"autopilot_machine": "nhons-macbook-pro", "max_attempts": 2}
+                    }
+                }),
+            )["ok"],
+            true
+        );
+        let spawn_default = dispatch(
+            &runner,
+            &board,
+            &json!({
+                "op": "act",
+                "action": "board.spawn_coordinator",
+                "args": {"workspace_id": "shopms"}
+            }),
+        );
+        assert_eq!(
+            spawn_default["ok"], true,
+            "spawn_coordinator failed: {spawn_default}"
+        );
+        assert_eq!(spawn_default["plan"]["machine"], "nhons-macbook-pro");
+        assert_eq!(spawn_default["plan"]["argv"][0], "claude");
+
+        let spawn_override = dispatch(
+            &runner,
+            &board,
+            &json!({
+                "op": "act",
+                "action": "board.spawn_coordinator",
+                "args": {"workspace_id": "shopms", "tool": "codex", "machine": "mbp-local"}
+            }),
+        );
+        assert_eq!(spawn_override["ok"], true);
+        assert_eq!(spawn_override["plan"]["machine"], "mbp-local");
+        assert_eq!(spawn_override["plan"]["argv"][0], "codex");
+
+        // Create card, link worker terminal, ask -> inbox -> direct reply -> escalate blank reply -> followup.
+        assert_eq!(
+            dispatch(
+                &runner,
+                &board,
+                &json!({
+                    "op": "act",
+                    "action": "board.create_card",
+                    "args": {"workspace_id": "shopms", "id": "S-1", "title": "Check null payload", "col": "swarm"}
+                }),
+            )["ok"],
+            true
+        );
+        assert_eq!(
+            dispatch(
+                &runner,
+                &board,
+                &json!({
+                    "op": "act",
+                    "action": "board.link_terminal",
+                    "args": {"workspace_id": "shopms", "card_id": "S-1", "terminal": "__nonexistent_worker_t99"}
+                }),
+            )["ok"],
+            true
+        );
+
+        let ask1 = dispatch(
+            &runner,
+            &board,
+            &json!({
+                "op": "act",
+                "action": "board.ask",
+                "args": {
+                    "workspace_id": "shopms",
+                    "card_id": "S-1",
+                    "question": "Use strict null check?",
+                    "from_terminal": "__nonexistent_worker_t99"
+                }
+            }),
+        );
+        assert_eq!(ask1["ok"], true, "ask1 failed: {ask1}");
+        assert_eq!(ask1["ask_id"], "ask-1");
+
+        let inbox = dispatch(
+            &runner,
+            &board,
+            &json!({
+                "op": "act",
+                "action": "board.inbox",
+                "args": {"workspace_id": "shopms"}
+            }),
+        );
+        assert_eq!(inbox["ok"], true);
+        assert_eq!(inbox["events"].as_array().unwrap().len(), 1);
+        assert_eq!(inbox["events"][0]["kind"], "worker_ask");
+
+        // Direct reply returns worker terminal and marks ask-1 answered.
+        let reply1 = dispatch(
+            &runner,
+            &board,
+            &json!({
+                "op": "act",
+                "action": "board.reply",
+                "args": {
+                    "workspace_id": "shopms",
+                    "card_id": "S-1",
+                    "ask_id": "ask-1",
+                    "answer": "Yes, enforce strict null check"
+                }
+            }),
+        );
+        assert_eq!(reply1["ok"], true, "reply1 failed: {reply1}");
+        assert_eq!(reply1["terminal"], "__nonexistent_worker_t99");
+        assert_eq!(
+            reply1["card"]["asks"][0]["answer"],
+            "Yes, enforce strict null check"
+        );
+
+        // Blank answer without escalate_po fails; with escalate_po: true succeeds & adds dec-ask-2.
+        let ask2 = dispatch(
+            &runner,
+            &board,
+            &json!({
+                "op": "act",
+                "action": "board.ask",
+                "args": {
+                    "workspace_id": "shopms",
+                    "card_id": "S-1",
+                    "question": "Allow admin password reset?"
+                }
+            }),
+        );
+        assert_eq!(ask2["ok"], true);
+        assert_eq!(ask2["ask_id"], "ask-2");
+
+        let bad_blank = dispatch(
+            &runner,
+            &board,
+            &json!({
+                "op": "act",
+                "action": "board.reply",
+                "args": {
+                    "workspace_id": "shopms",
+                    "card_id": "S-1",
+                    "ask_id": "ask-2",
+                    "answer": ""
+                }
+            }),
+        );
+        assert_eq!(bad_blank["ok"], false);
+
+        let esc_reply = dispatch(
+            &runner,
+            &board,
+            &json!({
+                "op": "act",
+                "action": "board.reply",
+                "args": {
+                    "workspace_id": "shopms",
+                    "card_id": "S-1",
+                    "ask_id": "ask-2",
+                    "answer": "",
+                    "escalate_po": true
+                }
+            }),
+        );
+        assert_eq!(esc_reply["ok"], true, "escalate reply failed: {esc_reply}");
+        assert_eq!(esc_reply["card"]["asks"][1]["escalated_to_po"], true);
+        assert_eq!(
+            esc_reply["card"]["asks"][1]["answer"],
+            "Escalated to PO for decision"
+        );
+        assert!(
+            esc_reply["card"]["decisions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["id"] == "dec-ask-2")
+        );
+
+        // Follow-up returns existing worker terminal; exceeding max_attempts as agent trips circuit breaker.
+        let fu1 = dispatch(
+            &runner,
+            &board,
+            &json!({
+                "op": "act",
+                "action": "board.followup",
+                "args": {
+                    "workspace_id": "shopms",
+                    "card_id": "S-1",
+                    "feedback": "Add edge case test for empty payload",
+                    "actor": "agent"
+                }
+            }),
+        );
+        assert_eq!(fu1["ok"], true, "followup1 failed: {fu1}");
+        assert_eq!(fu1["terminal"], "__nonexistent_worker_t99");
+        assert_eq!(fu1["card"]["attempt_epoch"], 2);
+
+        let fu2 = dispatch(
+            &runner,
+            &board,
+            &json!({
+                "op": "act",
+                "action": "board.followup",
+                "args": {
+                    "workspace_id": "shopms",
+                    "card_id": "S-1",
+                    "feedback": "Retry again",
+                    "actor": "agent"
+                }
+            }),
+        );
+        assert_eq!(fu2["ok"], true);
+        assert!(fu2["terminal"].is_null());
+        assert!(fu2["card"]["hold_reason"].as_str().is_some());
+
+        // Remote flag-injection validation for all new v0.6 remote builders and dispatch.
+        assert_eq!(
+            dispatch(
+                &runner,
+                &board,
+                &json!({
+                    "op": "act",
+                    "action": "board.register_remote",
+                    "args": {
+                        "machine": "nonexistent-peer-v06",
+                        "remote_ws_id": "shopms",
+                        "remote_root": "/Users/dev/shopms",
+                        "local_id": "shopms-remote-v06"
+                    }
+                }),
+            )["ok"],
+            true
+        );
+
+        assert_eq!(
+            build_remote_mode_args(
+                "shopms",
+                OrchestrationMode::Coordinator,
+                Some(Some("nhons-macbook-pro/t112")),
+                Actor::Human,
+            )
+            .unwrap(),
+            vec![
+                "mode",
+                "shopms",
+                "coordinator",
+                "--coordinator=nhons-macbook-pro/t112",
+                "--actor=human"
+            ]
+        );
+        assert!(
+            build_remote_mode_args(
+                "shopms",
+                OrchestrationMode::Coordinator,
+                Some(Some("--clear-coordinator")),
+                Actor::Human,
+            )
+            .is_err()
+        );
+        assert_eq!(
+            build_remote_reply_args("shopms", "S-1", "ask-2", "", true).unwrap(),
+            vec!["reply", "shopms", "S-1", "ask-2", "--escalate"]
+        );
+        assert!(build_remote_reply_args("shopms", "S-1", "ask-2", "", false).is_err());
+        assert!(build_remote_reply_args("shopms", "S-1", "ask-2", "--escalate", false).is_err());
+        assert!(build_remote_ask_args("shopms", "--help", "q", None).is_err());
+        assert!(build_remote_ask_args("shopms", "S-1", "--from=x", None).is_err());
+        assert!(build_remote_ask_args("shopms", "S-1", "q", Some("--help")).is_err());
+        assert!(
+            build_remote_followup_args("shopms", "S-1", "--actor=human", Actor::Agent).is_err()
+        );
+        assert!(build_remote_spawn_coordinator_args("shopms", Some("--help"), None).is_err());
+        assert!(build_remote_spawn_coordinator_args("shopms", None, Some("--help")).is_err());
+
+        for (action, args) in [
+            (
+                "board.set_mode",
+                json!({"workspace_id": "shopms-remote-v06", "mode": "coordinator", "coordinator_terminal": "--help"}),
+            ),
+            (
+                "board.spawn_coordinator",
+                json!({"workspace_id": "shopms-remote-v06", "tool": "--help"}),
+            ),
+            (
+                "board.ask",
+                json!({"workspace_id": "shopms-remote-v06", "card_id": "S-1", "question": "--from=x"}),
+            ),
+            (
+                "board.reply",
+                json!({"workspace_id": "shopms-remote-v06", "card_id": "S-1", "ask_id": "ask-1", "answer": "--escalate"}),
+            ),
+            (
+                "board.followup",
+                json!({"workspace_id": "shopms-remote-v06", "card_id": "S-1", "feedback": "--actor=human"}),
             ),
         ] {
             let resp = dispatch(

@@ -63,6 +63,17 @@ const USAGE: &str = "flightdeck: lightweight Herdr App companion (Multi-Project 
                                                     delete a card and record a sync tombstone (human-only)
     flightdeck board autopilot <ws-id> on|off|tick [--dry-run] [--actor human|agent]
                                                     enable/pause autopilot (human-only to enable) or run one tick
+    flightdeck board mode <ws-id> observer|coordinator|autopilot [--coordinator <term>|--clear-coordinator] [--actor human|agent]
+                                                    set orchestration mode and optional Coordinator terminal (human-only)
+    flightdeck board ask <ws-id> <card-id> <question> [--from <term>]
+                                                    record a worker question and wake the Coordinator
+    flightdeck board reply <ws-id> <card-id> <ask-id> [answer] [--escalate]
+                                                    reply to a worker question (or escalate to PO) and deliver via hc send
+    flightdeck board followup <ws-id> <card-id> <feedback> [--actor human|agent]
+                                                    send round-2 feedback directly into the existing worker terminal
+    flightdeck board inbox <ws-id>                  print host-local Coordinator events from .flightdeck/coord-inbox.json
+    flightdeck board spawn-coordinator <ws-id> [--tool claude|codex|agy] [--machine <m>]
+                                                    prepare a RunPlan to spawn a Wake-on-Event Coordinator session
     flightdeck board sync-gh <ws-id> [--dry-run]    sync open GitHub issues into the workspace board
     flightdeck board run <ws-id> <card-id> [--tool claude|codex|agy] [--machine <name>]
                                                     prepare a worktree and execution plan for an agent
@@ -576,6 +587,165 @@ fn parse_link_terminal_flags(args: &[String]) -> Result<ParsedLinkTerminalFlags,
         }
     }
     Ok(out)
+}
+
+struct ParsedModeFlags {
+    coordinator: Option<String>,
+    clear_coordinator: bool,
+    pos: Vec<String>,
+}
+
+fn parse_mode_flags(args: &[String]) -> Result<ParsedModeFlags, String> {
+    let mut out = ParsedModeFlags {
+        coordinator: None,
+        clear_coordinator: false,
+        pos: Vec::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--clear-coordinator" {
+            out.clear_coordinator = true;
+            i += 1;
+        } else if arg == "--coordinator" {
+            let Some(v) = args.get(i + 1) else {
+                return Err("--coordinator requires a terminal address".into());
+            };
+            out.coordinator = Some(v.clone());
+            i += 2;
+        } else if let Some(v) = arg.strip_prefix("--coordinator=") {
+            out.coordinator = Some(v.to_string());
+            i += 1;
+        } else {
+            out.pos.push(args[i].clone());
+            i += 1;
+        }
+    }
+    if out.clear_coordinator && out.coordinator.is_some() {
+        return Err("cannot combine --coordinator and --clear-coordinator".into());
+    }
+    Ok(out)
+}
+
+struct ParsedAskFlags {
+    from_terminal: Option<String>,
+    pos: Vec<String>,
+}
+
+fn parse_ask_flags(
+    args: &[String],
+    env_hc_terminal: Option<&str>,
+) -> Result<ParsedAskFlags, String> {
+    let mut explicit_from: Option<String> = None;
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--from" {
+            let Some(v) = args.get(i + 1) else {
+                return Err("--from requires a terminal address".into());
+            };
+            explicit_from = Some(v.clone());
+            i += 2;
+        } else if let Some(v) = arg.strip_prefix("--from=") {
+            explicit_from = Some(v.to_string());
+            i += 1;
+        } else {
+            pos.push(args[i].clone());
+            i += 1;
+        }
+    }
+    let from_terminal = explicit_from.or_else(|| {
+        env_hc_terminal
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    Ok(ParsedAskFlags { from_terminal, pos })
+}
+
+struct ParsedReplyFlags {
+    escalate_po: bool,
+    pos: Vec<String>,
+}
+
+fn parse_reply_flags(args: &[String]) -> ParsedReplyFlags {
+    let mut escalate_po = false;
+    let mut pos = Vec::new();
+    for arg in args {
+        if arg == "--escalate" || arg == "--escalate-po" {
+            escalate_po = true;
+        } else {
+            pos.push(arg.clone());
+        }
+    }
+    ParsedReplyFlags { escalate_po, pos }
+}
+
+struct ParsedSpawnCoordFlags {
+    tool: Option<String>,
+    machine: Option<String>,
+    pos: Vec<String>,
+}
+
+fn parse_spawn_coordinator_flags(args: &[String]) -> Result<ParsedSpawnCoordFlags, String> {
+    let mut out = ParsedSpawnCoordFlags {
+        tool: None,
+        machine: None,
+        pos: Vec::new(),
+    };
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--tool" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--tool requires claude|codex|agy".into());
+                };
+                out.tool = Some(v.clone());
+                i += 2;
+            }
+            "--machine" => {
+                let Some(v) = args.get(i + 1) else {
+                    return Err("--machine requires a machine name".into());
+                };
+                out.machine = Some(v.clone());
+                i += 2;
+            }
+            _ => {
+                if let Some(v) = arg.strip_prefix("--tool=") {
+                    out.tool = Some(v.to_string());
+                } else if let Some(v) = arg.strip_prefix("--machine=") {
+                    out.machine = Some(v.to_string());
+                } else {
+                    out.pos.push(args[i].clone());
+                }
+                i += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn send_offline_worker_message(
+    store: &board::BoardStore,
+    ws_id: &str,
+    terminal: &str,
+    text: &str,
+) -> Result<(), String> {
+    use board::autopilot::CoordinatorMessenger;
+    let safe_term = board::validate_terminal_addr(terminal)?;
+    let target_machine = store.local_checkout_for_ws(ws_id).and_then(|(_, root)| {
+        let raw = std::fs::read_to_string(root.join(".flightdeck/project.json")).ok()?;
+        let manifest: board::ProjectManifest = serde_json::from_str(&raw).ok()?;
+        manifest
+            .autopilot_machine
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+    let cfg = machine::load_machine();
+    let messenger = board::autopilot::HcCoordinatorMessenger::from_machine(&cfg);
+    messenger.send_message(target_machine.as_deref(), &safe_term, text)
 }
 
 fn parse_set_state_repo_arg(args: &[String]) -> Result<Option<String>, String> {
@@ -1367,6 +1537,287 @@ fn cmd_board(args: &[String]) {
                 Err(e) => fail(&e),
             }
         }
+        Some("mode") => {
+            let (actor, rest) =
+                extract_actor_flags(&args[1..], std::env::var_os("HC_TERMINAL_ID").is_some())
+                    .unwrap_or_else(|e| fail(&e));
+            let parsed = parse_mode_flags(&rest).unwrap_or_else(|e| fail(&e));
+            let (Some(ws_id), Some(mode_raw)) = (parsed.pos.first(), parsed.pos.get(1)) else {
+                fail(
+                    "usage: flightdeck board mode <ws-id> observer|coordinator|autopilot [--coordinator <term>|--clear-coordinator] [--actor human|agent]",
+                );
+            };
+            if parsed.pos.len() > 2 {
+                fail(
+                    "usage: flightdeck board mode <ws-id> observer|coordinator|autopilot [--coordinator <term>|--clear-coordinator] [--actor human|agent]",
+                );
+            }
+            let mode = board::OrchestrationMode::parse(mode_raw).unwrap_or_else(|e| fail(&e));
+            let mut req_args = json!({
+                "workspace_id": ws_id,
+                "mode": mode.as_str(),
+                "actor": actor_str(actor),
+            });
+            if parsed.clear_coordinator {
+                req_args["clear_coordinator"] = json!(true);
+            } else if let Some(ref term) = parsed.coordinator {
+                req_args["coordinator_terminal"] = json!(term);
+            }
+            let req = json!({
+                "op": "act",
+                "action": "board.set_mode",
+                "args": req_args,
+            });
+            if let Ok(v) = server::request_unix(&req) {
+                finish_hub_reply(v);
+                return;
+            }
+            let coord_opt = if parsed.clear_coordinator {
+                Some(None)
+            } else {
+                parsed.coordinator.map(Some)
+            };
+            match local_board_store().set_orchestration_mode(ws_id, mode, coord_opt, actor) {
+                Ok(manifest) => {
+                    let eff_mode = board::effective_orchestration_mode(&manifest);
+                    print_pretty(&json!({
+                        "ok": true,
+                        "mode": eff_mode.as_str(),
+                        "orchestration_mode": eff_mode.as_str(),
+                        "autopilot": manifest.autopilot,
+                        "coordinator_terminal": manifest.coordinator_terminal,
+                        "manifest": manifest,
+                    }));
+                }
+                Err(e) => fail(&e),
+            }
+        }
+        Some("ask") => {
+            let env_term = std::env::var("HC_TERMINAL_ID").ok();
+            let parsed =
+                parse_ask_flags(&args[1..], env_term.as_deref()).unwrap_or_else(|e| fail(&e));
+            let (Some(ws_id), Some(card_id)) = (parsed.pos.first(), parsed.pos.get(1)) else {
+                fail("usage: flightdeck board ask <ws-id> <card-id> <question> [--from <term>]");
+            };
+            let question = parsed.pos[2..].join(" ");
+            if question.trim().is_empty() {
+                fail("usage: flightdeck board ask <ws-id> <card-id> <question> [--from <term>]");
+            }
+            let req = json!({
+                "op": "act",
+                "action": "board.ask",
+                "args": {
+                    "workspace_id": ws_id,
+                    "card_id": card_id,
+                    "question": question,
+                    "from_terminal": parsed.from_terminal,
+                },
+            });
+            if let Ok(v) = server::request_unix(&req) {
+                finish_hub_reply(v);
+                return;
+            }
+            match local_board_store().ask_coordinator(
+                ws_id,
+                card_id,
+                &question,
+                parsed.from_terminal.as_deref(),
+            ) {
+                Ok(ask) => print_pretty(&json!({
+                    "ok": true,
+                    "ask_id": ask.id,
+                    "ask": ask,
+                    "card_id": card_id,
+                })),
+                Err(e) => fail(&e),
+            }
+        }
+        Some("reply") => {
+            let parsed = parse_reply_flags(&args[1..]);
+            let (Some(ws_id), Some(card_id), Some(ask_id)) =
+                (parsed.pos.first(), parsed.pos.get(1), parsed.pos.get(2))
+            else {
+                fail(
+                    "usage: flightdeck board reply <ws-id> <card-id> <ask-id> [answer] [--escalate]",
+                );
+            };
+            let answer = if parsed.pos.len() > 3 {
+                parsed.pos[3..].join(" ")
+            } else {
+                String::new()
+            };
+            if answer.trim().is_empty() && !parsed.escalate_po {
+                fail(
+                    "usage: flightdeck board reply <ws-id> <card-id> <ask-id> [answer] [--escalate]",
+                );
+            }
+            let req = json!({
+                "op": "act",
+                "action": "board.reply",
+                "args": {
+                    "workspace_id": ws_id,
+                    "card_id": card_id,
+                    "ask_id": ask_id,
+                    "answer": answer,
+                    "escalate_po": parsed.escalate_po,
+                },
+            });
+            if let Ok(v) = server::request_unix(&req) {
+                finish_hub_reply(v);
+                return;
+            }
+            let store = local_board_store();
+            match store.reply_worker(ws_id, card_id, ask_id, &answer, parsed.escalate_po) {
+                Ok((card, terminal_opt)) => {
+                    let msg_body = if answer.trim().is_empty() {
+                        "Escalated to PO for decision"
+                    } else {
+                        answer.trim()
+                    };
+                    let mut delivered = false;
+                    let mut delivery_error: Option<String> = None;
+                    if let Some(ref term) = terminal_opt {
+                        let msg = format!(
+                            "[flightdeck] Reply ({}/{}): {msg_body}",
+                            card.id,
+                            ask_id.trim()
+                        );
+                        match send_offline_worker_message(&store, ws_id, term, &msg) {
+                            Ok(()) => delivered = true,
+                            Err(e) => delivery_error = Some(e),
+                        }
+                    }
+                    let mut out = json!({
+                        "ok": true,
+                        "card_id": card.id,
+                        "card": card,
+                        "terminal": terminal_opt,
+                        "delivered": delivered,
+                    });
+                    if let Some(err) = delivery_error
+                        && let Some(obj) = out.as_object_mut()
+                    {
+                        obj.insert("delivery_error".into(), json!(err));
+                    }
+                    print_pretty(&out);
+                }
+                Err(e) => fail(&e),
+            }
+        }
+        Some("followup") => {
+            let (actor, pos) =
+                extract_actor_flags(&args[1..], std::env::var_os("HC_TERMINAL_ID").is_some())
+                    .unwrap_or_else(|e| fail(&e));
+            let (Some(ws_id), Some(card_id)) = (pos.first(), pos.get(1)) else {
+                fail(
+                    "usage: flightdeck board followup <ws-id> <card-id> <feedback> [--actor human|agent]",
+                );
+            };
+            let feedback = pos[2..].join(" ");
+            if feedback.trim().is_empty() {
+                fail(
+                    "usage: flightdeck board followup <ws-id> <card-id> <feedback> [--actor human|agent]",
+                );
+            }
+            let req = json!({
+                "op": "act",
+                "action": "board.followup",
+                "args": {
+                    "workspace_id": ws_id,
+                    "card_id": card_id,
+                    "feedback": feedback,
+                    "actor": actor_str(actor),
+                },
+            });
+            if let Ok(v) = server::request_unix(&req) {
+                finish_hub_reply(v);
+                return;
+            }
+            let store = local_board_store();
+            match store.followup_worker(ws_id, card_id, &feedback, actor) {
+                Ok((card, terminal_opt)) => {
+                    let mut delivered = false;
+                    let mut delivery_error: Option<String> = None;
+                    if let Some(ref term) = terminal_opt {
+                        let msg =
+                            format!("[flightdeck] Follow-up ({}): {}", card.id, feedback.trim());
+                        match send_offline_worker_message(&store, ws_id, term, &msg) {
+                            Ok(()) => delivered = true,
+                            Err(e) => delivery_error = Some(e),
+                        }
+                    }
+                    let mut out = json!({
+                        "ok": true,
+                        "card_id": card.id,
+                        "card": card,
+                        "terminal": terminal_opt,
+                        "delivered": delivered,
+                    });
+                    if let Some(err) = delivery_error
+                        && let Some(obj) = out.as_object_mut()
+                    {
+                        obj.insert("delivery_error".into(), json!(err));
+                    }
+                    print_pretty(&out);
+                }
+                Err(e) => fail(&e),
+            }
+        }
+        Some("inbox") => {
+            let Some(ws_id) = args.get(1) else {
+                fail("usage: flightdeck board inbox <ws-id>");
+            };
+            let req = json!({
+                "op": "act",
+                "action": "board.inbox",
+                "args": {"workspace_id": ws_id},
+            });
+            if let Ok(v) = server::request_unix(&req) {
+                if v["ok"] == true {
+                    print_pretty(&v["events"]);
+                } else {
+                    fail(v["error"].as_str().unwrap_or("inbox failed"));
+                }
+                return;
+            }
+            match local_board_store().list_coord_inbox(ws_id) {
+                Ok(events) => print_pretty(&events),
+                Err(e) => fail(&e),
+            }
+        }
+        Some("spawn-coordinator") => {
+            let parsed = parse_spawn_coordinator_flags(&args[1..]).unwrap_or_else(|e| fail(&e));
+            let Some(ws_id) = parsed.pos.first() else {
+                fail(
+                    "usage: flightdeck board spawn-coordinator <ws-id> [--tool claude|codex|agy] [--machine <m>]",
+                );
+            };
+            let req = json!({
+                "op": "act",
+                "action": "board.spawn_coordinator",
+                "args": {
+                    "workspace_id": ws_id,
+                    "tool": parsed.tool,
+                    "machine": parsed.machine,
+                },
+            });
+            if let Ok(v) = server::request_unix(&req) {
+                finish_hub_reply(v);
+                return;
+            }
+            match local_board_store().spawn_coordinator_plan(
+                ws_id,
+                parsed.tool.as_deref(),
+                parsed.machine.as_deref(),
+            ) {
+                Ok(plan) => print_pretty(&json!({
+                    "ok": true,
+                    "plan": &plan,
+                    "run": &plan,
+                })),
+                Err(e) => fail(&e),
+            }
+        }
         Some("autopilot") => {
             let (actor, rest) =
                 extract_actor_flags(&args[1..], std::env::var_os("HC_TERMINAL_ID").is_some())
@@ -1402,13 +1853,10 @@ fn cmd_board(args: &[String]) {
                         finish_hub_reply(v);
                         return;
                     }
-                    let patch = board::ProjectPatch {
-                        autopilot: Some(enabled),
-                        ..Default::default()
-                    };
-                    match local_board_store().patch_project(ws_id, patch, false, actor) {
+                    match local_board_store().set_autopilot(ws_id, enabled, actor) {
                         Ok(manifest) => print_pretty(&json!({
                             "ok": true,
+                            "mode": board::effective_orchestration_mode(&manifest).as_str(),
                             "autopilot": manifest.autopilot,
                             "manifest": manifest,
                         })),
@@ -1915,6 +2363,68 @@ mod tests {
         assert_eq!(parse_set_max_swarms_arg(&vec_s(&["4"])).unwrap(), 4);
         assert!(parse_set_max_swarms_arg(&vec_s(&[])).is_err());
         assert!(parse_set_max_swarms_arg(&vec_s(&["abc"])).is_err());
+
+        let mode_eq = parse_mode_flags(&vec_s(&[
+            "shopms",
+            "coordinator",
+            "--coordinator=nhons-macbook-pro/t112",
+        ]))
+        .unwrap();
+        assert_eq!(mode_eq.pos, vec_s(&["shopms", "coordinator"]));
+        assert_eq!(
+            mode_eq.coordinator.as_deref(),
+            Some("nhons-macbook-pro/t112")
+        );
+        assert!(!mode_eq.clear_coordinator);
+
+        let mode_clear =
+            parse_mode_flags(&vec_s(&["shopms", "observer", "--clear-coordinator"])).unwrap();
+        assert!(mode_clear.clear_coordinator);
+        assert!(mode_clear.coordinator.is_none());
+        assert!(
+            parse_mode_flags(&vec_s(&[
+                "shopms",
+                "coordinator",
+                "--coordinator",
+                "t1",
+                "--clear-coordinator"
+            ]))
+            .is_err()
+        );
+
+        let ask_env =
+            parse_ask_flags(&vec_s(&["shopms", "T-1", "Need schema?"]), Some("t77")).unwrap();
+        assert_eq!(ask_env.from_terminal.as_deref(), Some("t77"));
+        assert_eq!(ask_env.pos, vec_s(&["shopms", "T-1", "Need schema?"]));
+
+        let ask_flag = parse_ask_flags(
+            &vec_s(&[
+                "shopms",
+                "T-1",
+                "Need schema?",
+                "--from=nhons-macbook-pro/t88",
+            ]),
+            Some("t77"),
+        )
+        .unwrap();
+        assert_eq!(
+            ask_flag.from_terminal.as_deref(),
+            Some("nhons-macbook-pro/t88")
+        );
+
+        let reply_esc = parse_reply_flags(&vec_s(&["shopms", "T-1", "ask-2", "--escalate"]));
+        assert!(reply_esc.escalate_po);
+        assert_eq!(reply_esc.pos, vec_s(&["shopms", "T-1", "ask-2"]));
+
+        let spawn_c = parse_spawn_coordinator_flags(&vec_s(&[
+            "shopms",
+            "--tool=claude",
+            "--machine=nhons-macbook-pro",
+        ]))
+        .unwrap();
+        assert_eq!(spawn_c.pos, vec_s(&["shopms"]));
+        assert_eq!(spawn_c.tool.as_deref(), Some("claude"));
+        assert_eq!(spawn_c.machine.as_deref(), Some("nhons-macbook-pro"));
     }
 
     #[test]
@@ -1932,6 +2442,12 @@ mod tests {
             "board export",
             "board sync-state",
             "board delete",
+            "board mode",
+            "board ask",
+            "board reply",
+            "board followup",
+            "board inbox",
+            "board spawn-coordinator",
             "machine set-state-repo",
             "machine set-max-swarms",
             "sync_enabled",

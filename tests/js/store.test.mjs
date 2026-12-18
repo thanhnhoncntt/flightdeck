@@ -35,6 +35,12 @@ import {
   redactRepoUrl,
   planRunTarget,
   workspaceMatchesSpace,
+  orchestrationModeOf,
+  modeMeta,
+  MODE_IDS,
+  openAsks,
+  asksNeedingHuman,
+  isTerminalLive,
 } from "../../app/mods/flightdeck/store.js";
 
 test("buildSwarmModel builds recursive trees for both local and remote sub-sessions", () => {
@@ -1133,4 +1139,84 @@ test("workspaceMatchesSpace matches checkout roots per machine and resolveRunFol
 
   const plan = { machine: "nhons-macbook-pro", folder: "/Users/nhon/shopms/.flightdeck/worktrees/FD-5" };
   assert.equal(resolveRunFolder(plan, { folder: "/Users/nhon/postluma" }, ws, "mbp2"), "/Users/nhon/shopms/.flightdeck/worktrees/FD-5");
+});
+
+test("orchestrationModeOf resolves explicit mode, legacy autopilot flag, and falls back to observer", () => {
+  assert.deepEqual(MODE_IDS, ["observer", "coordinator", "autopilot"]);
+  assert.equal(orchestrationModeOf(null), "observer");
+  assert.equal(orchestrationModeOf({}), "observer");
+  assert.equal(orchestrationModeOf({ autopilot: true }), "autopilot");
+  assert.equal(orchestrationModeOf({ autopilot: true, orchestration_mode: "coordinator" }), "coordinator");
+  assert.equal(orchestrationModeOf({ autopilot: false, orchestration_mode: "autopilot" }), "autopilot");
+  assert.equal(orchestrationModeOf({ orchestration_mode: "Observer", autopilot: true }), "observer");
+  assert.equal(orchestrationModeOf({ orchestration_mode: "bogus", autopilot: true }), "autopilot");
+});
+
+test("modeMeta returns sentence-case labels and hints, defaulting to observer", () => {
+  assert.deepEqual(modeMeta("observer"), { id: "observer", label: "Observer", short: "Observe", hint: "Manual / external lead" });
+  assert.equal(modeMeta("coordinator").label, "Coordinator");
+  assert.equal(modeMeta("coordinator").hint, "AI lead wakes on events");
+  assert.equal(modeMeta("autopilot").label, "Autopilot");
+  assert.equal(modeMeta("autopilot").hint, "Fast zero-lead dispatch");
+  assert.equal(modeMeta("nope").id, "observer");
+});
+
+test("openAsks / asksNeedingHuman only surface unanswered questions nobody else will answer", () => {
+  const card = {
+    id: "FD-1",
+    asks: [
+      { id: "ask-1", question: "Old", answered_at_ms: 5, answer: "ok" },
+      { id: "ask-2", question: "Which API?" },
+      { id: "ask-3", question: "Escalated", escalated_to_po: true },
+    ],
+    decisions: [],
+  };
+  assert.deepEqual(openAsks(card).map((a) => a.id), ["ask-2", "ask-3"]);
+  assert.deepEqual(openAsks({}), []);
+  const observer = { orchestration_mode: "observer" };
+  assert.deepEqual(asksNeedingHuman(observer, card).map((a) => a.id), ["ask-2", "ask-3"]);
+  const ledCoord = { orchestration_mode: "coordinator", coordinator_terminal: "t112" };
+  assert.deepEqual(asksNeedingHuman(ledCoord, card).map((a) => a.id), ["ask-3"]);
+  const withDecision = { ...card, decisions: [{ id: "dec-ask-3", title: "Escalated", options: [], picked: null }] };
+  assert.deepEqual(asksNeedingHuman(ledCoord, withDecision), []);
+});
+
+test("isTerminalLive matches agents or live terminals by exact address", () => {
+  assert.equal(isTerminalLive(null, [], []), false);
+  assert.equal(isTerminalLive("t112", [{ address: "t112" }], []), true);
+  assert.equal(isTerminalLive("mac-b/t7", [], [{ address: "mac-b/t7", state: "live" }]), true);
+  assert.equal(isTerminalLive("t9", [], [{ address: "t9", state: "exited" }]), false);
+  assert.equal(isTerminalLive("t1", [{ address: "mac-b/t1" }], []), false);
+});
+
+test("BellEngine.observeBoardGates surfaces worker questions once, merged with an existing gate item", () => {
+  const bell = new BellEngine();
+  const ws = {
+    id: "shopms",
+    name: "ShopMS",
+    group: "Personal",
+    orchestration_mode: "observer",
+    columns: [{ id: "doing", name: "Doing", kind: "active" }, { id: "gate", name: "Review", kind: "gate" }],
+    cards: [
+      { id: "FD-1", title: "Checkout", col: "doing", asks: [{ id: "ask-1", question: "Use Stripe?" }] },
+      { id: "FD-2", title: "Login", col: "gate", asks: [{ id: "ask-1", question: "Keep SSO?" }] },
+      { id: "FD-3", title: "Done ask", col: "doing", asks: [{ id: "ask-1", question: "x", answered_at_ms: 1 }] },
+    ],
+  };
+  const gate = { workspace_id: "shopms", workspace_name: "ShopMS", card_id: "FD-2", title: "Login", col_name: "Review", pending_decisions: 0 };
+  bell.observeBoardGates({ all_gates: [], workspaces: [] }, 1000);
+  const r = bell.observeBoardGates({ all_gates: [gate], workspaces: [ws] }, 2000);
+  assert.equal(r.deliveries.length, 2);
+  const keys = bell.items.map((i) => i.key).sort();
+  assert.deepEqual(keys, ["board:shopms:FD-1", "board:shopms:FD-2"]);
+  const fd1 = bell.items.find((i) => i.cardId === "FD-1");
+  assert.equal(fd1.askId, "ask-1");
+  assert.equal(fd1.question, "Use Stripe?");
+  assert.match(fd1.detail, /Question: Use Stripe\?/);
+
+  const led = { ...ws, orchestration_mode: "coordinator", coordinator_terminal: "t112" };
+  const r2 = bell.observeBoardGates({ all_gates: [gate], workspaces: [led] }, 3000);
+  assert.equal(r2.changed, true);
+  assert.deepEqual(bell.items.map((i) => i.key), ["board:shopms:FD-2"]);
+  assert.equal(bell.items[0].askId, null);
 });

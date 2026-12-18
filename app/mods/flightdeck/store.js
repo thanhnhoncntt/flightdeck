@@ -1048,6 +1048,67 @@ export function hasPoSummary(card) {
   );
 }
 
+const ORCHESTRATION_MODES = {
+  observer: { id: "observer", label: "Observer", short: "Observe", hint: "Manual / external lead" },
+  coordinator: { id: "coordinator", label: "Coordinator", short: "Coord", hint: "AI lead wakes on events" },
+  autopilot: { id: "autopilot", label: "Autopilot", short: "Auto", hint: "Fast zero-lead dispatch" },
+};
+
+export const MODE_IDS = Object.keys(ORCHESTRATION_MODES);
+
+export function orchestrationModeOf(ws) {
+  const raw = typeof ws?.orchestration_mode === "string" ? ws.orchestration_mode.trim().toLowerCase() : "";
+  if (ORCHESTRATION_MODES[raw]) return raw;
+  return ws?.autopilot ? "autopilot" : "observer";
+}
+
+export function modeMeta(mode) {
+  return ORCHESTRATION_MODES[mode] ?? ORCHESTRATION_MODES.observer;
+}
+
+export function openAsks(card) {
+  return Array.isArray(card?.asks) ? card.asks.filter((a) => a && !a.answered_at_ms) : [];
+}
+
+export function asksNeedingHuman(ws, card) {
+  const asks = Array.isArray(card?.asks) ? card.asks : [];
+  if (!asks.length) return [];
+  const leadAttached = orchestrationModeOf(ws) === "coordinator" && Boolean(ws?.coordinator_terminal);
+  const openDecisions = new Set(
+    (card.decisions ?? []).filter((d) => d.picked === null || d.picked === undefined).map((d) => d.id),
+  );
+  return asks.filter((a) => {
+    if (!a || a.answered_at_ms) return false;
+    if (openDecisions.has(`dec-${a.id}`)) return false;
+    return Boolean(a.escalated_to_po) || !leadAttached;
+  });
+}
+
+export function isTerminalLive(addr, agentsList = [], terminalsList = []) {
+  if (!addr) return false;
+  const hit = (x) => x?.address === addr;
+  if ((agentsList ?? []).some(hit)) return true;
+  return (terminalsList ?? []).some((t) => t?.state === "live" && hit(t));
+}
+
+export function workspaceLiveSessions(ws, agentsList = [], terminalsList = [], spacesList = []) {
+  if (!ws) return [];
+  const spaceById = new Map((spacesList ?? []).map((sp) => [sp.id, sp]));
+  return buildSwarmModel(agentsList, terminalsList, spacesList)
+    .roots.filter((r) => {
+      const sp = spaceById.get(r.spaceId);
+      return sp ? workspaceMatchesSpace(ws, sp) : false;
+    })
+    .map((r) => ({
+      address: r.address,
+      title: r.title,
+      tool: shortToolName(r.program),
+      status: r.status,
+      machine: r.machine ?? null,
+      hasPane: Boolean(r.hasPane),
+    }));
+}
+
 export function extractIssueBadge(externalRef) {
   if (typeof externalRef !== "string") return null;
   const raw = externalRef.trim();
@@ -1540,7 +1601,8 @@ export class BellEngine {
     let changed = false;
     const rawGates = Array.isArray(boardView?.all_gates) ? boardView.all_gates : null;
     const rawNeeds = Array.isArray(boardView?.all_needs) ? boardView.all_needs : null;
-    if (!boardView || (!rawGates && !rawNeeds)) return { changed, deliveries };
+    const boardWorkspaces = Array.isArray(boardView?.workspaces) ? boardView.workspaces : [];
+    if (!boardView || (!rawGates && !rawNeeds && !boardWorkspaces.length)) return { changed, deliveries };
 
     const level = this.settings.levels.board ?? this.settings.levels.routine ?? "system";
     const activeKeys = new Set();
@@ -1551,6 +1613,28 @@ export class BellEngine {
     for (const g of rawGates ?? []) {
       if (g?.workspace_id && g?.card_id && !combined.has(`${g.workspace_id}:${g.card_id}`)) {
         combined.set(`${g.workspace_id}:${g.card_id}`, g);
+      }
+    }
+    for (const ws of boardWorkspaces) {
+      for (const card of ws?.cards ?? []) {
+        const ask = asksNeedingHuman(ws, card)[0];
+        if (!ask) continue;
+        const ck = `${ws.id}:${card.id}`;
+        const base = combined.get(ck);
+        const col = (ws.columns ?? []).find((c) => c.id === card.col);
+        combined.set(ck, {
+          workspace_id: ws.id,
+          workspace_name: ws.name,
+          workspace_group: ws.group,
+          card_id: card.id,
+          title: card.title,
+          col: card.col,
+          col_name: col?.name,
+          owner_machine: card.owner_machine,
+          ...(base ?? {}),
+          ask_id: ask.id,
+          ask_question: String(ask.question ?? "").trim(),
+        });
       }
     }
 
@@ -1568,8 +1652,11 @@ export class BellEngine {
       const holdReason = (typeof g.hold_reason === "string" ? g.hold_reason.trim() : g.hold_reason) || null;
       const pendingDecisions = Math.max(0, Number(g.pending_decisions) || 0);
       const colName = g.col_name || "Review";
+      const askId = g.ask_id ?? null;
+      const question = askId ? g.ask_question || "Worker question" : null;
       const parts = [colName];
-      if (pendingDecisions > 0) parts.push("Decision required");
+      if (question) parts.push(`Question: ${question}`);
+      else if (pendingDecisions > 0) parts.push("Decision required");
       else if (holdReason) parts.push(`Hold: ${holdReason}`);
       else if (staleEvidence) parts.push("Checks outdated — mark current");
       else if (g.brief_first) parts.push(g.brief_first);
@@ -1593,6 +1680,8 @@ export class BellEngine {
         staleEvidence,
         holdReason,
         pendingDecisions,
+        askId,
+        question,
         title,
         detail,
         spaceId: `board:${g.workspace_id}`,
@@ -1611,7 +1700,8 @@ export class BellEngine {
         existing.approveLabel !== nextItem.approveLabel ||
         existing.staleEvidence !== nextItem.staleEvidence ||
         existing.holdReason !== nextItem.holdReason ||
-        existing.pendingDecisions !== nextItem.pendingDecisions;
+        existing.pendingDecisions !== nextItem.pendingDecisions ||
+        existing.askId !== nextItem.askId;
       if (isNew || !existing) {
         const item = this.upsertItem(nextItem);
         changed = true;
@@ -1620,8 +1710,14 @@ export class BellEngine {
           if (d) deliveries.push(d);
         }
       } else if (mutated) {
+        const freshAsk = Boolean(nextItem.askId && existing.askId !== nextItem.askId);
         Object.assign(existing, nextItem);
+        if (freshAsk) existing.unread = true;
         changed = true;
+        if (freshAsk && this.seededBoard) {
+          const d = this.planDelivery(existing, level, focusCtx);
+          if (d) deliveries.push(d);
+        }
       }
     }
 

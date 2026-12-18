@@ -47,6 +47,12 @@ import {
   parsePlanLinesToBatch,
   compactScope,
   resolveScreenshotPath,
+  orchestrationModeOf,
+  modeMeta,
+  MODE_IDS,
+  openAsks,
+  isTerminalLive,
+  workspaceLiveSessions,
 } from "./store.js";
 
 const WORKFLOWS = [
@@ -229,6 +235,10 @@ export default class BoardView {
     this.bridgeWsIdInput = InputState.new({ placeholder: "Remote workspace ID (e.g. my-app)" });
     this.bridgeRootInput = InputState.new({ placeholder: "Remote folder (e.g. /Users/dev/my-app)" });
     this.bridgeLocalIdInput = InputState.new({ placeholder: "Local alias ID (optional)" });
+    this.replyInput = InputState.new({ placeholder: "Answer the worker…" });
+    this.followupInput = InputState.new({ placeholder: "Round-2 instructions for the same worker…" });
+    this.followupForKey = null;
+    this.coordAttachOpen = false;
 
     this.newCardTitle.on("submit", (_e, cx) => this.submitComposer(cx));
     this.bounceNote.on("submit", (_e, cx) => this.submitActiveBounce(cx));
@@ -242,6 +252,8 @@ export default class BoardView {
     this.bridgeWsIdInput.on("change", (_e, cx) => cx.notify());
     this.bridgeRootInput.on("change", (_e, cx) => cx.notify());
     this.bridgeLocalIdInput.on("change", (_e, cx) => cx.notify());
+    this.replyInput.on("submit", (_e, cx) => this.submitActiveReply(cx));
+    this.followupInput.on("submit", (_e, cx) => this.submitActiveFollowup(cx));
 
     this.consumeJump();
     this.sub = subscribeBoard(
@@ -494,22 +506,6 @@ export default class BoardView {
     });
   }
 
-  setAutopilot(ws, enabled, cx) {
-    if (!ws?.id) return;
-    this.openMenu = null;
-    this.runAction(
-      `${enabled ? "Enable" : "Pause"} autopilot`,
-      "board.autopilot_set",
-      { workspace_id: ws.id, enabled: Boolean(enabled) },
-      cx,
-      (res) => {
-        if (!res?.note) {
-          this.toast = `Autopilot ${res?.autopilot ? "ON" : "OFF"} for ${ws.name}`;
-        }
-      },
-    );
-  }
-
   runAutopilotTick(ws, cx) {
     if (!ws?.id) return;
     this.openMenu = null;
@@ -525,6 +521,83 @@ export default class BoardView {
           : `Autopilot tick: nothing to dispatch for ${ws.name}`;
       }
     });
+  }
+
+  setMode(ws, mode, cx, extra = null) {
+    if (!ws?.id || !MODE_IDS.includes(mode)) return;
+    this.coordAttachOpen = false;
+    const args = { workspace_id: ws.id, mode, ...(extra ?? {}) };
+    this.runAction(`Set ${modeMeta(mode).label}`, "board.set_mode", args, cx, (res) => {
+      if (!res?.note) this.toast = `${ws.name}: ${modeMeta(mode).label} mode`;
+    });
+  }
+
+  spawnCoordinator(ws, cx, tool = "claude") {
+    if (!ws?.id) return;
+    this.openMenu = null;
+    this.coordAttachOpen = false;
+    this.runAction("Start lead", "board.spawn_coordinator", { workspace_id: ws.id, tool }, cx, (res) => {
+      const plan = res.plan ?? res.run ?? res.run_plan ?? null;
+      if (res.terminal && !plan) {
+        this.focusTerminal(res.terminal);
+        this.toastError = false;
+        this.toast = res.note ?? `Coordinator ${res.terminal} is live for ${ws.name}`;
+        return;
+      }
+      if (plan) {
+        this.openRunPlan(ws, plan, { name: `${ws.id}-lead`, tool, task: `Coordinate ${ws.name}`, label: `${ws.name} lead` });
+        if (!this.toastError) this.toast = `${this.toast}. Attach it once it is live`;
+      }
+    });
+  }
+
+  focusTerminal(addr) {
+    if (!addr || checking()) return;
+    const hasPane = (agents() ?? []).some((a) => a?.address === addr);
+    run(hasPane ? "pane.focus" : "terminal.peek", { terminal: addr });
+  }
+
+  findCard(key) {
+    if (!key) return null;
+    for (const ws of this.data?.workspaces ?? []) {
+      for (const card of ws.cards ?? []) {
+        if (cardKey(ws.id, card.id) === key) return { ws, card };
+      }
+    }
+    return null;
+  }
+
+  replyToAsk(ws, card, ask, escalate, cx) {
+    if (!ws?.id || !card?.id || !ask?.id) return;
+    const answer = this.replyInput.value().trim();
+    if (!answer && !escalate) return;
+    const args = { workspace_id: ws.id, card_id: card.id, ask_id: ask.id, answer };
+    if (escalate) args.escalate_po = true;
+    this.runAction(escalate ? `Ask PO on ${card.id}` : `Reply ${card.id}`, "board.reply", args, cx, (res) => {
+      this.replyInput.set_value("");
+      if (!res?.note) this.toast = escalate ? `Sent ${card.id} question to PO` : `Replied to ${card.id}`;
+    });
+  }
+
+  submitActiveReply(cx) {
+    const sel = this.selectedCard ? this.findCard(cardKey(this.selectedCard.wsId, this.selectedCard.cardId)) : null;
+    const ask = sel ? openAsks(sel.card)[0] : null;
+    if (ask) this.replyToAsk(sel.ws, sel.card, ask, false, cx);
+  }
+
+  sendFollowup(ws, card, cx) {
+    const feedback = this.followupInput.value().trim();
+    if (!ws?.id || !card?.id || !feedback) return;
+    this.runAction(`Follow up ${card.id}`, "board.followup", { workspace_id: ws.id, card_id: card.id, feedback }, cx, (res) => {
+      this.followupInput.set_value("");
+      this.followupForKey = null;
+      if (!res?.note) this.toast = res?.terminal ? `Sent follow-up to ${res.terminal}` : `Follow-up queued for ${card.id}`;
+    });
+  }
+
+  submitActiveFollowup(cx) {
+    const hit = this.findCard(this.followupForKey);
+    if (hit) this.sendFollowup(hit.ws, hit.card, cx);
   }
 
   syncGitHub(ws, cx) {
@@ -727,32 +800,40 @@ export default class BoardView {
     const args = { workspace_id: ws.id, card_id: card.id, tool: this.runTool };
     if (machineArg) args.machine = machineArg;
     this.runAction(`Start ${this.runTool}`, "board.prepare_run", args, cx, (res) => {
-      const plan = res.plan ?? res.run ?? res.run_plan ?? res;
       this.runPickerForKey = null;
-      const localMachineId = this.data?.machine?.machine_id ?? null;
-      const target = planRunTarget(plan, ws, spaces() ?? [], localMachineId);
-      const name = plan.tab_name || `${ws.id}-${card.id.toLowerCase()}`;
-      const argv = Array.isArray(plan.argv) && plan.argv.length ? plan.argv : [this.runTool];
-      const task = plan.prompt || `${card.id}: ${card.title}`;
-      const where = target.machine || "This Mac";
-      try {
-        if (target.command === "space.new") {
-          const spaceArgs = { name: ws.name, tab: name, argv, task, machine: target.machine, focus: true };
-          if (target.folder) spaceArgs.folder = target.folder;
-          run("space.new", spaceArgs);
-        } else {
-          const tabArgs = { name, argv, task, focus: true };
-          if (target.folder) tabArgs.folder = target.folder;
-          if (target.spaceId) tabArgs.space = target.spaceId;
-          run("tab.new", tabArgs);
-        }
-        this.toastError = false;
-        this.toast = `Started ${argv[0]} for ${card.id} on ${where}`;
-      } catch (e) {
-        this.toastError = true;
-        this.toast = `Could not open a terminal on ${where}: ${String(e?.message ?? e)}`;
-      }
+      this.openRunPlan(ws, res.plan ?? res.run ?? res.run_plan ?? res, {
+        name: `${ws.id}-${card.id.toLowerCase()}`,
+        tool: this.runTool,
+        task: `${card.id}: ${card.title}`,
+        label: card.id,
+      });
     });
+  }
+
+  openRunPlan(ws, plan, { name, tool, task, label }) {
+    const localMachineId = this.data?.machine?.machine_id ?? null;
+    const target = planRunTarget(plan, ws, spaces() ?? [], localMachineId);
+    const tabName = plan?.tab_name || name;
+    const argv = Array.isArray(plan?.argv) && plan.argv.length ? plan.argv : [tool];
+    const prompt = plan?.prompt || task;
+    const where = target.machine || "This Mac";
+    try {
+      if (target.command === "space.new") {
+        const spaceArgs = { name: ws.name, tab: tabName, argv, task: prompt, machine: target.machine, focus: true };
+        if (target.folder) spaceArgs.folder = target.folder;
+        run("space.new", spaceArgs);
+      } else {
+        const tabArgs = { name: tabName, argv, task: prompt, focus: true };
+        if (target.folder) tabArgs.folder = target.folder;
+        if (target.spaceId) tabArgs.space = target.spaceId;
+        run("tab.new", tabArgs);
+      }
+      this.toastError = false;
+      this.toast = `Started ${argv[0]} for ${label} on ${where}`;
+    } catch (e) {
+      this.toastError = true;
+      this.toast = `Could not open a terminal on ${where}: ${String(e?.message ?? e)}`;
+    }
   }
 
   openComposer(colId, resolved, cx) {
@@ -2024,27 +2105,6 @@ export default class BoardView {
       )
       .when(Boolean(quickFilter), (h) => h.child(quickFilter))
       .child(div().flex_1())
-      .when(!isMulti && Boolean(singleWs?.autopilot), (h) =>
-        h.child(
-          h_flex()
-            .id(`bd-top-autopilot-${singleWs.id}`)
-            .flex_none()
-            .h(26)
-            .px(8)
-            .gap(6)
-            .items_center()
-            .rounded(6)
-            .bg(alpha(k.success, 0.12))
-            .border_1()
-            .border_color(alpha(k.success, 0.28))
-            .cursor_pointer()
-            .hover((st) => st.bg(alpha(k.success, 0.2)))
-            .tooltip(`Autopilot ON (${singleWs.autopilot_tool || "claude"}) — click to pause`)
-            .on_click((_e, cx) => this.setAutopilot(singleWs, false, cx))
-            .child(Dot(k.success, 6))
-            .child(div().text_size(TEXT.xs).font_medium().text_color(k.success).child("Autopilot")),
-        ),
-      )
       .child(
         Button(
           "bd-go-needs",
@@ -2287,6 +2347,8 @@ export default class BoardView {
   }
 
   renderAutopilotSettings(ws, machine, k, s) {
+    const mode = orchestrationModeOf(ws);
+    const meta = modeMeta(mode);
     const localId = machine?.machine_id || null;
     const machineItems = this.runMachineChoices(ws).map((m) => ({
       id: m.id === "local" ? (localId || "local") : m.id,
@@ -2306,10 +2368,32 @@ export default class BoardView {
         .items_center()
         .child(div().w(56).flex_none().text_size(TEXT.xs).text_color(k.dim).child(label))
         .child(div().flex_1().min_w(0).child(control));
+    const modePicker = v_flex()
+      .flex_none()
+      .px(8)
+      .pt(4)
+      .pb(4)
+      .gap(4)
+      .child(
+        Segmented(
+          "bd-mode",
+          MODE_IDS.map((id) => ({ id, label: modeMeta(id).label, tooltip: modeMeta(id).hint, flex1: true })),
+          mode,
+          (id, cx) => {
+            if (id !== mode) this.setMode(ws, id, cx);
+          },
+          k,
+          { fullWidth: true },
+        ),
+      )
+      .child(div().text_size(TEXT.xs).text_color(k.dim).child(meta.hint));
+    if (mode === "observer") return v_flex().flex_none().pb(4).child(modePicker);
     return v_flex()
       .flex_none()
       .gap(2)
       .pb(4)
+      .child(modePicker)
+      .when(mode === "coordinator", (v) => v.child(this.renderCoordinatorRow(ws, k, s)))
       .when(machineItems.length > 1, (v) =>
         v.child(
           row(
@@ -2368,7 +2452,112 @@ export default class BoardView {
           .tooltip(`Dispatch ready tasks now on ${machineItems.find((m) => m.id === activeMachine)?.label || "This Mac"}`)
           .on_click((_e, cx) => this.runAutopilotTick(ws, cx))
           .child(Icon("play", { size: 12, color: k.muted }))
-          .child(div().flex_1().text_size(TEXT.sm).text_color(k.fg).child("Run Autopilot now")),
+          .child(div().flex_1().text_size(TEXT.sm).text_color(k.fg).child("Run now")),
+      );
+  }
+
+  renderCoordinatorRow(ws, k, s) {
+    const addr = ws.coordinator_terminal || null;
+    const liveAgents = agents() ?? [];
+    const liveTerms = terminals() ?? [];
+    const live = isTerminalLive(addr, liveAgents, liveTerms);
+    const sessions = this.coordAttachOpen ? workspaceLiveSessions(ws, liveAgents, liveTerms, spaces() ?? []) : [];
+    return v_flex()
+      .flex_none()
+      .gap(2)
+      .child(
+        h_flex()
+          .flex_none()
+          .min_h(32)
+          .px(8)
+          .gap(8)
+          .items_center()
+          .child(div().w(56).flex_none().text_size(TEXT.xs).text_color(k.dim).child("Lead"))
+          .child(
+            addr
+              ? h_flex()
+                  .id("bd-coord-term")
+                  .flex_1()
+                  .min_w(0)
+                  .gap(6)
+                  .items_center()
+                  .cursor_pointer()
+                  .tooltip(live ? `Focus ${addr}` : `${addr} is not live`)
+                  .on_click(() => this.focusTerminal(addr))
+                  .child(Dot(live ? k.success : k.dim, 6))
+                  .child(Mono(addr, { color: live ? k.fg : k.muted }, k))
+                  .when(!live, (h) => h.child(div().text_size(TEXT.xs).text_color(k.dim).child("offline")))
+              : div().flex_1().text_size(TEXT.sm).text_color(k.dim).child("Not attached"),
+          ),
+      )
+      .child(
+        h_flex()
+          .flex_none()
+          .px(8)
+          .pb(4)
+          .gap(6)
+          .items_center()
+          .child(
+            Button(
+              "bd-coord-spawn",
+              {
+                label: "Start Claude lead",
+                icon: "play",
+                variant: "secondary",
+                size: "sm",
+                disabled: Boolean(this.busy),
+                tooltip: "Open a Claude session briefed as this board's coordinator",
+                onClick: (_e, cx) => this.spawnCoordinator(ws, cx),
+              },
+              k,
+            ),
+          )
+          .child(
+            Button(
+              "bd-coord-attach",
+              {
+                label: "Attach live…",
+                icon: "link",
+                variant: "ghost",
+                size: "sm",
+                onClick: (_e, cx) => {
+                  this.coordAttachOpen = !this.coordAttachOpen;
+                  cx.notify();
+                },
+              },
+              k,
+            ),
+          ),
+      )
+      .when(this.coordAttachOpen, (v) =>
+        v.child(
+          v_flex()
+            .flex_none()
+            .mx(8)
+            .mb(4)
+            .gap(2)
+            .when(!sessions.length, (l) =>
+              l.child(div().py(4).text_size(TEXT.xs).text_color(k.dim).child("No live sessions in this project")),
+            )
+            .children(
+              sessions.slice(0, 6).map((sess, idx) =>
+                h_flex()
+                  .id(`bd-coord-pick-${idx}`)
+                  .min_h(28)
+                  .px(8)
+                  .gap(8)
+                  .items_center()
+                  .rounded(6)
+                  .cursor_pointer()
+                  .when(sess.address === addr, (r) => r.bg(s.field))
+                  .hover((st) => st.bg(s.field))
+                  .on_click((_e, cx) => this.setMode(ws, "coordinator", cx, { coordinator_terminal: sess.address }))
+                  .child(Dot(sess.status === "working" ? k.working : k.success, 6))
+                  .child(div().flex_1().min_w(0).truncate().text_size(TEXT.xs).text_color(k.fg).child(sess.title))
+                  .child(Mono(sess.address, { color: k.dim }, k)),
+              ),
+            ),
+        ),
       );
   }
 
@@ -2379,7 +2568,6 @@ export default class BoardView {
     const slots = machine?.max_swarms ?? 3;
     const heavyLocked = Boolean(machine?.heavy_locked);
     const planTargetWs = singleWs ?? resolved.list[0] ?? null;
-    const apOn = Boolean(!isMulti && singleWs?.autopilot);
 
     return v_flex()
       .flex_none()
@@ -2393,34 +2581,6 @@ export default class BoardView {
       .border_color(k.border)
       .when(!isMulti && Boolean(singleWs), (v) =>
         v
-          .child(
-            h_flex()
-              .id("bd-more-autopilot")
-              .h(30)
-              .px(8)
-              .gap(8)
-              .items_center()
-              .rounded(6)
-              .cursor_pointer()
-              .hover((st) => st.bg(k.hover))
-              .tooltip(apOn ? "Pause Autopilot on this board" : "Dispatch queued tasks to agents automatically")
-              .on_click((_e, cx) => this.setAutopilot(singleWs, !apOn, cx))
-              .child(Icon("sparkles", { size: 12, color: apOn ? k.success : k.muted }))
-              .child(div().flex_1().text_size(TEXT.sm).text_color(k.fg).child(apOn ? "Autopilot on" : "Autopilot paused"))
-              .child(
-                h_flex()
-                  .w(26)
-                  .h(15)
-                  .p(2)
-                  .rounded(8)
-                  .items_center()
-                  .when(apOn, (sw) =>
-                    sw.justify_end().bg(alpha(k.success, 0.28)).border_1().border_color(alpha(k.success, 0.6)),
-                  )
-                  .when(!apOn, (sw) => sw.bg(k.raised).border_1().border_color(k.border))
-                  .child(div().size(9).rounded(4).bg(apOn ? k.success : k.dim)),
-              ),
-          )
           .child(this.renderAutopilotSettings(singleWs, machine, k, s))
           .when(Boolean(singleWs.gh_repo), (v2) =>
             v2.child(
@@ -2665,6 +2825,7 @@ export default class BoardView {
       selLaneId = isMulti ? (CANONICAL_LANES.find((l) => l.kind === (selCol?.kind ?? "queue"))?.id ?? null) : sel.card.col;
     }
     const badge = !isMulti && singleWs ? wsSyncBadge(singleWs) : null;
+    const mode = !isMulti && singleWs ? orchestrationModeOf(singleWs) : "observer";
 
     const stages = [];
     lanes.forEach(({ lane, entries }, idx) => {
@@ -2739,6 +2900,34 @@ export default class BoardView {
           ),
         ),
       )
+      .when(mode !== "observer", (h) => {
+        const live = mode === "autopilot" || isTerminalLive(singleWs.coordinator_terminal, liveAgents, liveTerms);
+        const workers = singleWs.autopilot_workers ?? this.data?.machine?.max_swarms ?? null;
+        const label = mode === "autopilot" && workers ? `${modeMeta(mode).label} · ${workers}` : modeMeta(mode).label;
+        return h.child(
+          h_flex()
+            .id("bd-mode-pill")
+            .flex_none()
+            .h(24)
+            .px(8)
+            .gap(6)
+            .items_center()
+            .rounded(6)
+            .cursor_pointer()
+            .hover((st) => st.bg(s.field))
+            .tooltip(
+              mode === "coordinator"
+                ? `${modeMeta(mode).hint}. Lead ${singleWs.coordinator_terminal || "not attached"}`
+                : `${modeMeta(mode).hint}. ${singleWs.autopilot_tool || "claude"} workers`,
+            )
+            .on_click((_e, cx) => {
+              this.openMenu = "more";
+              cx.notify();
+            })
+            .child(Dot(live ? k.success : k.working, 6))
+            .child(div().text_size(TEXT.xs).text_color(k.muted).child(label)),
+        );
+      })
       .when(Boolean(badge) && badge?.kind === "hybrid", (h) =>
         h.child(
           h_flex()
@@ -3617,6 +3806,125 @@ export default class BoardView {
     const machineChoices = this.runMachineChoices(ws);
     const activeRunMachine = this.runMachineFor(ws);
 
+    const asks = openAsks(card);
+    const ask = asks[0] ?? null;
+    const canFollowup = orderedTracks.some((t) => t.terminal);
+    const followOpen = canFollowup && this.followupForKey === key;
+    const followupButton = canFollowup
+      ? Button(
+          `bd-followup-open-${card.id}`,
+          {
+            label: "Follow up",
+            icon: "terminal",
+            variant: "ghost",
+            size: "sm",
+            tooltip: "Send round-2 instructions into the same worker session",
+            onClick: (_e, cx) => {
+              this.followupForKey = followOpen ? null : key;
+              if (!followOpen) this.followupInput.focus();
+              cx.notify();
+            },
+          },
+          k,
+        )
+      : null;
+
+    const asksBlock = ask
+      ? v_flex()
+          .flex_none()
+          .p(12)
+          .gap(8)
+          .rounded(8)
+          .bg(alpha(k.done, 0.05))
+          .border_1()
+          .border_color(alpha(k.done, 0.25))
+          .child(
+            h_flex()
+              .gap(8)
+              .items_center()
+              .child(Dot(k.done, 8))
+              .child(div().flex_1().text_size(TEXT.sm).font_medium().text_color(k.fg).child("Worker question"))
+              .when(asks.length > 1, (h) => h.child(div().text_size(TEXT.xs).text_color(k.dim).child(`1 of ${asks.length}`)))
+              .when(Boolean(ask.from_terminal), (h) => h.child(Mono(ask.from_terminal, { color: k.dim }, k))),
+          )
+          .child(div().text_size(TEXT.sm).text_color(k.fg).line_height(1.4).whitespace_normal().child(String(ask.question ?? "")))
+          .child(fieldInput(this.replyInput, k, s, { height: 32, flex: false }))
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(
+                Button(
+                  `bd-ask-reply-${card.id}`,
+                  {
+                    label: "Reply",
+                    variant: "primary",
+                    size: "sm",
+                    disabled: Boolean(this.busy),
+                    onClick: (_e, cx) => this.replyToAsk(ws, card, ask, false, cx),
+                  },
+                  k,
+                ),
+              )
+              .child(
+                Button(
+                  `bd-ask-po-${card.id}`,
+                  {
+                    label: "Ask PO",
+                    variant: "ghost",
+                    size: "sm",
+                    disabled: Boolean(this.busy),
+                    tooltip: "Escalate as a decision for the product owner",
+                    onClick: (_e, cx) => this.replyToAsk(ws, card, ask, true, cx),
+                  },
+                  k,
+                ),
+              )
+              .when(Boolean(ask.escalated_to_po), (h) => h.child(div().text_size(TEXT.xs).text_color(k.dim).child("With PO"))),
+          )
+      : null;
+
+    const followupBlock = followOpen
+      ? v_flex()
+          .flex_none()
+          .pt(4)
+          .gap(6)
+          .child(fieldInput(this.followupInput, k, s, { height: 32, flex: false }))
+          .child(
+            h_flex()
+              .gap(6)
+              .items_center()
+              .child(
+                Button(
+                  `bd-followup-send-${card.id}`,
+                  {
+                    label: "Send follow-up",
+                    variant: "primary",
+                    size: "sm",
+                    disabled: Boolean(this.busy),
+                    onClick: (_e, cx) => this.sendFollowup(ws, card, cx),
+                  },
+                  k,
+                ),
+              )
+              .child(
+                Button(
+                  `bd-followup-cancel-${card.id}`,
+                  {
+                    label: "Cancel",
+                    variant: "ghost",
+                    size: "sm",
+                    onClick: (_e, cx) => {
+                      this.followupForKey = null;
+                      cx.notify();
+                    },
+                  },
+                  k,
+                ),
+              ),
+          )
+      : null;
+
     let needsBlock = null;
     if (blockingHold) {
       needsBlock = v_flex()
@@ -3896,6 +4204,7 @@ export default class BoardView {
                   ),
                 ),
               )
+              .when(Boolean(followupButton), (h) => h.child(followupButton))
               .child(
                 Button(
                   `bd-insp-peek-${card.id}`,
@@ -4110,7 +4419,8 @@ export default class BoardView {
               .min_h(32)
               .gap(6)
               .items_center()
-              .child(div().flex_1().text_size(TEXT.sm).text_color(k.dim).child("Not started"))
+              .child(div().flex_1().text_size(TEXT.sm).text_color(k.dim).child(canFollowup ? "Not live" : "Not started"))
+              .when(Boolean(followupButton), (h) => h.child(followupButton))
               .when((unlinkedSessions ?? []).length > 0, (h) =>
                 h.child(
                   Button(
@@ -4219,6 +4529,7 @@ export default class BoardView {
                       this.selectedCard = null;
                       this.bounceForKey = null;
                       this.runPickerForKey = null;
+                      this.followupForKey = null;
                       this.stagePickerOpen = false;
                       cx.notify();
                     },
@@ -4353,16 +4664,18 @@ export default class BoardView {
                 ),
             ),
           )
+          .when(Boolean(asksBlock), (b) => b.child(asksBlock))
           .when(Boolean(needsBlock), (b) => b.child(needsBlock))
           .child(
             this.renderInspectorSectionHeader(
               liveAgent?.subCount > 0 ? `Agent · ${liveAgent.subCount} sub` : "Agent",
-              !(hasNeedsBlock || showPoSummary),
+              !(hasNeedsBlock || showPoSummary || asksBlock),
               k,
               s,
             ),
           )
           .child(agentBlock)
+          .when(Boolean(followupBlock), (b) => b.child(followupBlock))
           .when(briefLines.length > 0, (b) =>
             b
               .child(this.renderInspectorSectionHeader("Brief", false, k, s))

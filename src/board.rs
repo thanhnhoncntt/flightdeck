@@ -84,6 +84,108 @@ pub enum MergeStrategy {
     Trunk,
 }
 
+/// Workspace orchestration mode: manual observer, event-driven AI coordinator, or zero-lead autopilot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum OrchestrationMode {
+    #[default]
+    Observer,
+    Coordinator,
+    Autopilot,
+}
+
+impl OrchestrationMode {
+    /// Returns the canonical kebab-case mode name (`"observer"`, `"coordinator"`, or `"autopilot"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observer => "observer",
+            Self::Coordinator => "coordinator",
+            Self::Autopilot => "autopilot",
+        }
+    }
+
+    /// Parses `"observer"`, `"coordinator"`, or `"autopilot"` (case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        raw.parse()
+    }
+}
+
+impl FromStr for OrchestrationMode {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "observer" => Ok(Self::Observer),
+            "coordinator" => Ok(Self::Coordinator),
+            "autopilot" => Ok(Self::Autopilot),
+            other => Err(format!(
+                "invalid orchestration_mode {other:?} (expected \"observer\", \"coordinator\", or \"autopilot\")"
+            )),
+        }
+    }
+}
+
+/// Resolves the effective orchestration mode for `manifest`, preserving v0.4/v0.5 `autopilot` compatibility.
+pub fn effective_orchestration_mode(manifest: &ProjectManifest) -> OrchestrationMode {
+    if let Some(mode) = manifest.orchestration_mode {
+        mode
+    } else if manifest.autopilot {
+        OrchestrationMode::Autopilot
+    } else {
+        OrchestrationMode::Observer
+    }
+}
+
+/// Resolves the effective coordinator tool family, defaulting to `"claude"`.
+pub fn effective_coordinator_tool(manifest: &ProjectManifest) -> &str {
+    manifest
+        .coordinator_tool
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("claude")
+}
+
+/// Validates a Herdr terminal address such as `"t112"` or `"nhons-macbook-pro/t112"`.
+pub fn validate_terminal_addr(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c == '\0') {
+        return Err(format!("invalid terminal address {raw:?}"));
+    }
+    let valid_seg = |seg: &str| {
+        !seg.is_empty()
+            && !seg.starts_with('-')
+            && seg != "."
+            && seg != ".."
+            && !seg.contains("..")
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            && seg.chars().any(|c| c.is_ascii_alphanumeric())
+    };
+    if let Some((machine_part, term_part)) = trimmed.split_once('/') {
+        if term_part.contains('/') {
+            return Err(format!(
+                "invalid terminal address {raw:?} (expected \"<term>\" or \"<machine>/<term>\")"
+            ));
+        }
+        machine::validate_machine_name(machine_part)?;
+        if !valid_seg(term_part) {
+            return Err(format!(
+                "invalid terminal address {raw:?} (allowed segment chars: A-Z, a-z, 0-9, ., _, -)"
+            ));
+        }
+        Ok(format!("{machine_part}/{term_part}"))
+    } else {
+        if !valid_seg(trimmed) {
+            return Err(format!(
+                "invalid terminal address {raw:?} (allowed chars: A-Z, a-z, 0-9, ., _, -; no leading -)"
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+}
+
 /// Bounded side-effect hook executed only on explicit human approval of a gate column.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -277,6 +379,11 @@ pub struct ProjectPatch {
     pub state_repo: Option<Option<String>>,
     pub sync_enabled: Option<bool>,
     pub autopilot: Option<bool>,
+    pub orchestration_mode: Option<OrchestrationMode>,
+    #[serde(default, deserialize_with = "deserialize_opt_opt_string")]
+    pub coordinator_terminal: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_opt_string")]
+    pub coordinator_tool: Option<Option<String>>,
     pub autopilot_tool: Option<String>,
     pub autopilot_review_tool: Option<String>,
     pub autopilot_timeout_mins: Option<u32>,
@@ -437,6 +544,12 @@ pub struct ProjectManifest {
     pub sync_enabled: bool,
     #[serde(default)]
     pub autopilot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestration_mode: Option<OrchestrationMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_terminal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinator_tool: Option<String>,
     #[serde(default = "default_autopilot_tool")]
     pub autopilot_tool: String,
     #[serde(default = "default_review_tool")]
@@ -522,6 +635,38 @@ pub struct DecisionGate {
     pub picked: Option<usize>,
 }
 
+/// Worker question queued for the Coordinator (and optionally escalated to the human PO).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAsk {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_terminal: Option<String>,
+    pub question: String,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(default)]
+    pub escalated_to_po: bool,
+}
+
+/// Host-local coordinator wakeup event persisted in `.flightdeck/coord-inbox.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordEvent {
+    pub id: String,
+    pub kind: String,
+    pub card_id: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_terminal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at_ms: Option<u64>,
+}
+
 /// Step-spine audit entry recorded on a card.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardStep {
@@ -565,6 +710,8 @@ pub struct Card {
     pub screenshots: Vec<ScreenshotRef>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub decisions: Vec<DecisionGate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asks: Vec<PendingAsk>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub brief: Vec<String>,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -607,6 +754,7 @@ impl Default for Card {
             evidence: Vec::new(),
             screenshots: Vec::new(),
             decisions: Vec::new(),
+            asks: Vec::new(),
             brief: Vec::new(),
             steps: Vec::new(),
             external_ref: None,
@@ -634,6 +782,7 @@ pub fn board_schema_json() -> Value {
             "trackers": ["local", "github-issues", "gitlab-issues", "jira"],
             "merge_strategies": ["squash", "merge", "trunk"],
             "agent_tools": ["agy", "claude", "codex"],
+            "orchestration_modes": ["observer", "coordinator", "autopilot"],
             "presets": [
                 "simple",
                 "multi-repo-pr",
@@ -682,7 +831,10 @@ pub fn board_schema_json() -> Value {
             "board.link_terminal",
             "board.sync_gh",
             "board.autopilot_tick",
-            "board.register_remote"
+            "board.register_remote",
+            "board.ask",
+            "board.reply",
+            "board.followup"
         ],
         "human_only_actions": [
             "approve on gate columns",
@@ -692,6 +844,7 @@ pub fn board_schema_json() -> Value {
             "remove, rename, or retype existing gate columns",
             "modify gate_hook on any column",
             "enable autopilot",
+            "change orchestration_mode, coordinator_terminal, or coordinator_tool",
             "modify gh_repo",
             "raise max_attempts",
             "modify auth profiles",
@@ -1123,6 +1276,9 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 state_repo: None,
                 sync_enabled: false,
                 autopilot: false,
+                orchestration_mode: None,
+                coordinator_terminal: None,
+                coordinator_tool: None,
                 autopilot_tool: default_autopilot_tool(),
                 autopilot_review_tool: default_review_tool(),
                 autopilot_timeout_mins: default_timeout_mins(),
@@ -1189,6 +1345,9 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 state_repo: None,
                 sync_enabled: false,
                 autopilot: false,
+                orchestration_mode: None,
+                coordinator_terminal: None,
+                coordinator_tool: None,
                 autopilot_tool: default_autopilot_tool(),
                 autopilot_review_tool: default_review_tool(),
                 autopilot_timeout_mins: default_timeout_mins(),
@@ -1260,6 +1419,9 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 state_repo: None,
                 sync_enabled: false,
                 autopilot: false,
+                orchestration_mode: None,
+                coordinator_terminal: None,
+                coordinator_tool: None,
                 autopilot_tool: default_autopilot_tool(),
                 autopilot_review_tool: default_review_tool(),
                 autopilot_timeout_mins: default_timeout_mins(),
@@ -1325,6 +1487,9 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 state_repo: None,
                 sync_enabled: false,
                 autopilot: false,
+                orchestration_mode: None,
+                coordinator_terminal: None,
+                coordinator_tool: None,
                 autopilot_tool: default_autopilot_tool(),
                 autopilot_review_tool: default_review_tool(),
                 autopilot_timeout_mins: default_timeout_mins(),
@@ -1375,6 +1540,9 @@ fn build_preset(preset: &str, name: &str) -> Result<(ProjectManifest, BoardConfi
                 state_repo: None,
                 sync_enabled: false,
                 autopilot: false,
+                orchestration_mode: None,
+                coordinator_terminal: None,
+                coordinator_tool: None,
                 autopilot_tool: default_autopilot_tool(),
                 autopilot_review_tool: default_review_tool(),
                 autopilot_timeout_mins: default_timeout_mins(),
@@ -1765,6 +1933,7 @@ impl BoardStore {
                 evidence: Vec::new(),
                 screenshots: Vec::new(),
                 decisions: Vec::new(),
+                asks: Vec::new(),
                 brief,
                 steps: Vec::new(),
                 external_ref: None,
@@ -1895,6 +2064,7 @@ impl BoardStore {
                     evidence: Vec::new(),
                     screenshots: Vec::new(),
                     decisions,
+                    asks: Vec::new(),
                     brief: item
                         .brief
                         .into_iter()
@@ -2042,74 +2212,160 @@ impl BoardStore {
                 card.evidence = ev.clone();
             }
 
-            if verdict_norm == "fail" {
-                apply_bounce_to_card(&manifest, &board, &mut card, report.summary.as_deref())?;
-            } else {
-                let cur_idx = board
+            if effective_orchestration_mode(&manifest) == OrchestrationMode::Coordinator {
+                let cur_col_name = board
                     .columns
                     .iter()
-                    .position(|c| c.id == card.col)
-                    .ok_or_else(|| {
-                        format!("card {card_id:?} is in unknown column {:?}", card.col)
-                    })?;
-                let cur_col = &board.columns[cur_idx];
-                let has_failing_badge = cleaned_evidence
-                    .as_ref()
-                    .is_some_and(|ev| ev.iter().any(|b| !b.ok));
-                let has_valid_passing_proof = !has_failing_badge
-                    && (sha.is_some()
-                        || cleaned_evidence.as_ref().is_some_and(|ev| !ev.is_empty()));
-                if has_valid_passing_proof {
-                    card.stale_evidence = false;
+                    .find(|c| c.id == card.col)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or(&card.col);
+                if verdict_norm == "pass" {
+                    let has_failing_badge = cleaned_evidence
+                        .as_ref()
+                        .is_some_and(|ev| ev.iter().any(|b| !b.ok));
+                    let has_valid_passing_proof = !has_failing_badge
+                        && (sha.is_some()
+                            || cleaned_evidence.as_ref().is_some_and(|ev| !ev.is_empty()));
+                    if has_valid_passing_proof {
+                        card.stale_evidence = false;
+                    }
                 }
-
+                let from_terminal = card
+                    .tracks
+                    .iter()
+                    .rev()
+                    .find(|t| t.status == "active")
+                    .and_then(|t| t.terminal.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                for track in &mut card.tracks {
+                    if track.status == "active" {
+                        track.status = "reported".into();
+                    }
+                }
                 let sha_suffix = card
                     .head_sha
                     .as_deref()
                     .map(|s| format!(" (sha {s})"))
                     .unwrap_or_default();
+                let detail = card
+                    .summary_changed
+                    .as_deref()
+                    .or_else(|| {
+                        report
+                            .summary
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or(&card.title)
+                    .to_string();
                 let step_summary = report
                     .summary
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
-                    .unwrap_or_else(|| format!("Passed in {}", cur_col.name));
-
-                if cur_col.kind == ColumnKind::Active
-                    && let Some(next_col) = board.columns.get(cur_idx + 1)
-                {
-                    let next_track_status = if next_col.kind == ColumnKind::Done {
-                        "done"
+                    .unwrap_or_else(|| detail.clone());
+                card.steps.push(CardStep {
+                    name: if verdict_norm == "pass" {
+                        "Worker reported".into()
                     } else {
-                        "review"
-                    };
-                    for track in &mut card.tracks {
-                        if track.status == "active" {
-                            track.status = next_track_status.into();
-                        }
-                    }
-                    card.col = next_col.id.clone();
-                    card.steps.push(CardStep {
-                        name: "Worker passed".into(),
-                        status: "ok".into(),
-                        summary: step_summary,
-                        dur: String::new(),
-                        log: format!("{} -> {}{}", cur_col.name, next_col.id, sha_suffix),
-                    });
+                        "Worker reported fail".into()
+                    },
+                    status: if verdict_norm == "pass" {
+                        "ok".into()
+                    } else {
+                        "rejected".into()
+                    },
+                    summary: step_summary,
+                    dur: String::new(),
+                    log: format!(
+                        "Awaiting Coordinator in {cur_col_name} ({verdict_norm}){sha_suffix}"
+                    ),
+                });
+                write_typed_json(&path, &card)?;
+                let _ = append_coord_event(
+                    &root,
+                    "worker_done",
+                    &card.id,
+                    format!("{verdict_norm}: {detail}"),
+                    from_terminal,
+                    None,
+                    now,
+                );
+                card
+            } else {
+                if verdict_norm == "fail" {
+                    apply_bounce_to_card(&manifest, &board, &mut card, report.summary.as_deref())?;
                 } else {
-                    card.steps.push(CardStep {
-                        name: "Worker verified".into(),
-                        status: "ok".into(),
-                        summary: step_summary,
-                        dur: String::new(),
-                        log: format!("Verified in {}{}", cur_col.name, sha_suffix),
-                    });
-                }
-            }
+                    let cur_idx = board
+                        .columns
+                        .iter()
+                        .position(|c| c.id == card.col)
+                        .ok_or_else(|| {
+                            format!("card {card_id:?} is in unknown column {:?}", card.col)
+                        })?;
+                    let cur_col = &board.columns[cur_idx];
+                    let has_failing_badge = cleaned_evidence
+                        .as_ref()
+                        .is_some_and(|ev| ev.iter().any(|b| !b.ok));
+                    let has_valid_passing_proof = !has_failing_badge
+                        && (sha.is_some()
+                            || cleaned_evidence.as_ref().is_some_and(|ev| !ev.is_empty()));
+                    if has_valid_passing_proof {
+                        card.stale_evidence = false;
+                    }
 
-            write_typed_json(&path, &card)?;
-            card
+                    let sha_suffix = card
+                        .head_sha
+                        .as_deref()
+                        .map(|s| format!(" (sha {s})"))
+                        .unwrap_or_default();
+                    let step_summary = report
+                        .summary
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("Passed in {}", cur_col.name));
+
+                    if cur_col.kind == ColumnKind::Active
+                        && let Some(next_col) = board.columns.get(cur_idx + 1)
+                    {
+                        let next_track_status = if next_col.kind == ColumnKind::Done {
+                            "done"
+                        } else {
+                            "review"
+                        };
+                        for track in &mut card.tracks {
+                            if track.status == "active" {
+                                track.status = next_track_status.into();
+                            }
+                        }
+                        card.col = next_col.id.clone();
+                        card.steps.push(CardStep {
+                            name: "Worker passed".into(),
+                            status: "ok".into(),
+                            summary: step_summary,
+                            dur: String::new(),
+                            log: format!("{} -> {}{}", cur_col.name, next_col.id, sha_suffix),
+                        });
+                    } else {
+                        card.steps.push(CardStep {
+                            name: "Worker verified".into(),
+                            status: "ok".into(),
+                            summary: step_summary,
+                            dur: String::new(),
+                            log: format!("Verified in {}{}", cur_col.name, sha_suffix),
+                        });
+                    }
+                }
+
+                write_typed_json(&path, &card)?;
+                card
+            }
         };
         self.refresh_and_bump();
         Ok(card)
@@ -2194,6 +2450,19 @@ impl BoardStore {
                 });
                 if in_gate || crosses_gate {
                     return Err("agents cannot bypass a human gate directly into done".into());
+                }
+            }
+
+            if card.col != to_col {
+                let next_status = if target_col.kind == ColumnKind::Done {
+                    "done"
+                } else {
+                    "review"
+                };
+                for track in &mut card.tracks {
+                    if track.status == "reported" {
+                        track.status = next_status.into();
+                    }
                 }
             }
 
@@ -2671,6 +2940,45 @@ impl BoardStore {
                 }
                 manifest.sync_enabled = enabled;
             }
+            if let Some(term_opt) = patch.coordinator_terminal {
+                if actor == Actor::Agent {
+                    return Err(
+                        "agents cannot modify coordinator_terminal; attaching a coordinator requires human approval"
+                            .into(),
+                    );
+                }
+                manifest.coordinator_terminal = match term_opt {
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(validate_terminal_addr(trimmed)?)
+                        }
+                    }
+                    None => None,
+                };
+            }
+            if let Some(tool_opt) = patch.coordinator_tool {
+                if actor == Actor::Agent {
+                    return Err(
+                        "agents cannot modify coordinator_tool; changing coordinator tool requires human approval"
+                            .into(),
+                    );
+                }
+                manifest.coordinator_tool = match tool_opt {
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            let (_, family, _) = parse_agent_tool(trimmed)?;
+                            Some(family.to_string())
+                        }
+                    }
+                    None => None,
+                };
+            }
             if let Some(enabled) = patch.autopilot {
                 if actor == Actor::Agent && enabled {
                     return Err(
@@ -2679,6 +2987,31 @@ impl BoardStore {
                     );
                 }
                 manifest.autopilot = enabled;
+                if patch.orchestration_mode.is_none() {
+                    manifest.orchestration_mode = Some(if !enabled {
+                        OrchestrationMode::Observer
+                    } else if manifest.orchestration_mode == Some(OrchestrationMode::Coordinator)
+                        || manifest
+                            .coordinator_terminal
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty())
+                    {
+                        OrchestrationMode::Coordinator
+                    } else {
+                        OrchestrationMode::Autopilot
+                    });
+                }
+            }
+            if let Some(mode) = patch.orchestration_mode {
+                if actor == Actor::Agent {
+                    return Err(
+                        "agents cannot change orchestration_mode; switching orchestration mode requires human approval"
+                            .into(),
+                    );
+                }
+                manifest.orchestration_mode = Some(mode);
+                manifest.autopilot = mode != OrchestrationMode::Observer;
             }
             if let Some(tool) = patch.autopilot_tool {
                 let (_, family, _) = parse_agent_tool(&tool)?;
@@ -2808,6 +3141,341 @@ impl BoardStore {
         Ok(manifest)
     }
 
+    /// Sets the workspace's orchestration mode (`observer`, `coordinator`, or `autopilot`) and
+    /// optionally updates `coordinator_terminal`, keeping `manifest.autopilot` synchronized.
+    /// Human-only: agents cannot switch orchestration mode or attach a coordinator.
+    pub fn set_orchestration_mode(
+        &self,
+        ws_id: &str,
+        mode: OrchestrationMode,
+        coordinator_terminal: Option<Option<String>>,
+        actor: Actor,
+    ) -> Result<ProjectManifest, String> {
+        self.patch_project(
+            ws_id,
+            ProjectPatch {
+                orchestration_mode: Some(mode),
+                coordinator_terminal,
+                ..Default::default()
+            },
+            false,
+            actor,
+        )
+    }
+
+    /// Toggles background orchestration cleanly while preserving `Coordinator` mode if already
+    /// configured or attached to a coordinator terminal.
+    pub fn set_autopilot(
+        &self,
+        ws_id: &str,
+        enabled: bool,
+        actor: Actor,
+    ) -> Result<ProjectManifest, String> {
+        self.patch_project(
+            ws_id,
+            ProjectPatch {
+                autopilot: Some(enabled),
+                ..Default::default()
+            },
+            false,
+            actor,
+        )
+    }
+
+    /// Records a worker question on `card_id` and queues a `worker_ask` event in `.flightdeck/coord-inbox.json`.
+    pub fn ask_coordinator(
+        &self,
+        ws_id: &str,
+        card_id: &str,
+        question: &str,
+        from_terminal: Option<&str>,
+    ) -> Result<PendingAsk, String> {
+        let question = question.trim();
+        if question.is_empty() {
+            return Err("question must not be empty".into());
+        }
+        let validated_term = match from_terminal.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(term) => Some(validate_terminal_addr(term)?),
+            None => None,
+        };
+
+        let ask = {
+            let _lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let root = self.resolve_workspace_root(ws_id)?;
+            let (mut card, path) = load_card_with_path(&root, card_id)?;
+
+            let next_num = card
+                .asks
+                .iter()
+                .filter_map(|a| {
+                    a.id.strip_prefix("ask-")
+                        .and_then(|n| n.parse::<u64>().ok())
+                })
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            let ask_id = format!("ask-{next_num}");
+            let now = paths::now_ms();
+            let ask = PendingAsk {
+                id: ask_id.clone(),
+                from_terminal: validated_term.clone(),
+                question: question.to_string(),
+                created_at_ms: now,
+                answered_at_ms: None,
+                answer: None,
+                escalated_to_po: false,
+            };
+            card.asks.push(ask.clone());
+            let term_suffix = validated_term
+                .as_deref()
+                .map(|t| format!(" from {t}"))
+                .unwrap_or_default();
+            card.steps.push(CardStep {
+                name: "Question".into(),
+                status: "waiting".into(),
+                summary: question.to_string(),
+                dur: String::new(),
+                log: format!("Ask {ask_id}{term_suffix}"),
+            });
+            card.last_activity_ms = Some(now);
+            card.updated_at_ms = Some(now);
+            write_typed_json(&path, &card)?;
+            append_coord_event(
+                &root,
+                "worker_ask",
+                &card.id,
+                question.to_string(),
+                validated_term,
+                Some(ask_id),
+                now,
+            )?;
+            ask
+        };
+        self.refresh_and_bump();
+        Ok(ask)
+    }
+
+    /// Marks `ask_id` on `card_id` answered, optionally escalating a PO `DecisionGate` onto the card,
+    /// and returns `(updated_card, target_terminal)` so the caller can deliver the reply into the worker terminal.
+    pub fn reply_worker(
+        &self,
+        ws_id: &str,
+        card_id: &str,
+        ask_id: &str,
+        answer: &str,
+        escalate_po: bool,
+    ) -> Result<(Card, Option<String>), String> {
+        let ask_id = ask_id.trim();
+        if ask_id.is_empty() {
+            return Err("ask_id must not be empty".into());
+        }
+        let trimmed_answer = answer.trim();
+        if trimmed_answer.is_empty() && !escalate_po {
+            return Err("answer must not be empty".into());
+        }
+        let answer_text = if trimmed_answer.is_empty() {
+            "Escalated to PO for decision".to_string()
+        } else {
+            trimmed_answer.to_string()
+        };
+
+        let result = {
+            let _lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let root = self.resolve_workspace_root(ws_id)?;
+            let (mut card, path) = load_card_with_path(&root, card_id)?;
+            let now = paths::now_ms();
+
+            let (ask_from_term, ask_question) = {
+                let ask = card
+                    .asks
+                    .iter_mut()
+                    .find(|a| a.id == ask_id)
+                    .ok_or_else(|| format!("ask {ask_id:?} not found on card {card_id:?}"))?;
+                ask.answer = Some(answer_text.clone());
+                ask.answered_at_ms = Some(now);
+                ask.escalated_to_po = escalate_po;
+                (ask.from_terminal.clone(), ask.question.clone())
+            };
+
+            card.steps.push(CardStep {
+                name: "Reply".into(),
+                status: if escalate_po {
+                    "escalated".into()
+                } else {
+                    "ok".into()
+                },
+                summary: answer_text.clone(),
+                dur: String::new(),
+                log: format!(
+                    "Reply to {ask_id}{}",
+                    if escalate_po {
+                        " (escalated to PO)"
+                    } else {
+                        ""
+                    }
+                ),
+            });
+
+            if escalate_po {
+                let dec_id = format!("dec-{ask_id}");
+                if !card.decisions.iter().any(|d| d.id == dec_id) {
+                    card.decisions.push(DecisionGate {
+                        id: dec_id,
+                        title: ask_question,
+                        options: vec![
+                            DecisionOption {
+                                title: "Approve proposal".into(),
+                                desc: answer_text.clone(),
+                            },
+                            DecisionOption {
+                                title: "Reject / revise".into(),
+                                desc: String::new(),
+                            },
+                        ],
+                        picked: None,
+                    });
+                }
+            }
+
+            let target_terminal = ask_from_term
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| find_card_worker_terminal(&card));
+
+            card.last_activity_ms = Some(now);
+            card.updated_at_ms = Some(now);
+            write_typed_json(&path, &card)?;
+            (card, target_terminal)
+        };
+        self.refresh_and_bump();
+        Ok(result)
+    }
+
+    /// Sends round-2 feedback back into an existing worker session while tracking `attempt_epoch`
+    /// and enforcing the Circuit Breaker for non-human actors.
+    pub fn followup_worker(
+        &self,
+        ws_id: &str,
+        card_id: &str,
+        feedback: &str,
+        actor: Actor,
+    ) -> Result<(Card, Option<String>), String> {
+        let feedback = feedback.trim();
+        if feedback.is_empty() {
+            return Err("feedback must not be empty".into());
+        }
+
+        let result = {
+            let _lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let root = self.resolve_workspace_root(ws_id)?;
+            let manifest = load_manifest(&root)?;
+            let (mut card, path) = load_card_with_path(&root, card_id)?;
+
+            if let Some(reason) = card
+                .hold_reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Err(format!(
+                    "card {card_id:?} is on hold ({reason}); resume it before sending follow-up"
+                ));
+            }
+
+            let now = paths::now_ms();
+            card.attempt_epoch = card.attempt_epoch.saturating_add(1);
+            card.updated_at_ms = Some(now);
+            let max_attempts = manifest.max_attempts.max(1);
+
+            if actor != Actor::Human && card.attempt_epoch > max_attempts {
+                let hold_msg = format!(
+                    "Loop limit reached ({} attempts) — needs human review",
+                    card.attempt_epoch
+                );
+                card.hold_reason = Some(hold_msg.clone());
+                card.steps.push(CardStep {
+                    name: "Circuit breaker".into(),
+                    status: "hold".into(),
+                    summary: hold_msg,
+                    dur: String::new(),
+                    log: format!(
+                        "Auto-held on follow-up at attempt_epoch {} (limit {max_attempts})",
+                        card.attempt_epoch
+                    ),
+                });
+                write_typed_json(&path, &card)?;
+                (card, None)
+            } else {
+                let existing_terminal = find_card_worker_terminal(&card);
+                if let Some(ref term) = existing_terminal
+                    && let Some(track) = card.tracks.iter_mut().rev().find(|t| {
+                        t.terminal
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| s == term)
+                    })
+                {
+                    track.status = "active".into();
+                }
+                card.stale_evidence = false;
+                card.last_activity_ms = Some(now);
+                let term_suffix = existing_terminal
+                    .as_deref()
+                    .map(|t| format!(" -> {t}"))
+                    .unwrap_or_default();
+                card.steps.push(CardStep {
+                    name: "Follow-up".into(),
+                    status: "running".into(),
+                    summary: feedback.to_string(),
+                    dur: String::new(),
+                    log: format!("Attempt #{}{term_suffix}: {feedback}", card.attempt_epoch),
+                });
+                write_typed_json(&path, &card)?;
+                (card, existing_terminal)
+            }
+        };
+        self.refresh_and_bump();
+        Ok(result)
+    }
+
+    /// Returns host-local coordinator events persisted in `.flightdeck/coord-inbox.json`.
+    pub fn list_coord_inbox(&self, ws_id: &str) -> Result<Vec<CoordEvent>, String> {
+        let _lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let root = self.resolve_workspace_root(ws_id)?;
+        Ok(load_coord_inbox(&root))
+    }
+
+    /// Marks the given event IDs in `.flightdeck/coord-inbox.json` as delivered.
+    pub fn mark_coord_events_delivered(&self, ws_id: &str, ids: &[String]) -> Result<(), String> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let changed = {
+            let _lock = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let root = self.resolve_workspace_root(ws_id)?;
+            let mut events = load_coord_inbox(&root);
+            let now = paths::now_ms();
+            let mut mutated = false;
+            for ev in &mut events {
+                if ev.delivered_at_ms.is_none() && id_set.contains(ev.id.as_str()) {
+                    ev.delivered_at_ms = Some(now);
+                    mutated = true;
+                }
+            }
+            if mutated {
+                write_typed_json(&coord_inbox_path(&root), &events)?;
+            }
+            mutated
+        };
+        if changed {
+            self.refresh_and_bump();
+        }
+        Ok(())
+    }
+
     /// Returns a compact, token-efficient snapshot strictly scoped to `ws_id` with zero other
     /// workspaces visible and zero machine auth-profile secrets exposed.
     pub fn workspace_context_json(&self, ws_id: &str) -> Result<Value, String> {
@@ -2830,6 +3498,7 @@ impl BoardStore {
         let mut gate_n = 0usize;
         let mut done_n = 0usize;
         let mut needs_human_n = 0usize;
+        let mut pending_asks_n = 0usize;
 
         let card_summaries: Vec<Value> = cards
             .iter()
@@ -2849,11 +3518,22 @@ impl BoardStore {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                if !is_done && (is_gate || active_hold.is_some() || card.stale_evidence) {
-                    needs_human_n += 1;
-                }
                 let pending_decisions =
                     card.decisions.iter().filter(|d| d.picked.is_none()).count();
+                let card_pending_asks = card
+                    .asks
+                    .iter()
+                    .filter(|a| a.answered_at_ms.is_none())
+                    .count();
+                pending_asks_n += card_pending_asks;
+                if !is_done
+                    && (is_gate
+                        || active_hold.is_some()
+                        || card.stale_evidence
+                        || pending_decisions > 0)
+                {
+                    needs_human_n += 1;
+                }
                 let checks_ok = card.evidence.iter().filter(|e| e.ok).count();
                 let tracks: Vec<Value> = card
                     .tracks
@@ -2882,6 +3562,8 @@ impl BoardStore {
                     "stale_evidence": card.stale_evidence,
                     "hold_reason": active_hold,
                     "pending_decisions": pending_decisions,
+                    "pending_asks": card_pending_asks,
+                    "asks": card.asks,
                     "checks_ok": checks_ok,
                     "checks_total": card.evidence.len(),
                     "tracks": tracks,
@@ -2911,6 +3593,9 @@ impl BoardStore {
             .collect();
 
         let project_key = effective_project_key(&root, &manifest);
+        let orch_mode = effective_orchestration_mode(&manifest);
+        let coord_tool = effective_coordinator_tool(&manifest);
+        let coord_inbox = load_coord_inbox(&root);
 
         Ok(json!({
             "manifest": {
@@ -2927,6 +3612,9 @@ impl BoardStore {
                 "state_repo": manifest.state_repo.as_deref().map(machine::redact_repo_url),
                 "sync_enabled": manifest.sync_enabled,
                 "autopilot": manifest.autopilot,
+                "orchestration_mode": orch_mode,
+                "coordinator_terminal": manifest.coordinator_terminal,
+                "coordinator_tool": coord_tool,
                 "autopilot_tool": manifest.autopilot_tool,
                 "autopilot_review_tool": manifest.autopilot_review_tool,
                 "autopilot_timeout_mins": manifest.autopilot_timeout_mins,
@@ -2940,6 +3628,11 @@ impl BoardStore {
                 "is_demo": is_under_demo_root(&root),
             },
             "project_key": project_key,
+            "orchestration_mode": orch_mode,
+            "coordinator_terminal": manifest.coordinator_terminal,
+            "coordinator_tool": coord_tool,
+            "pending_asks": pending_asks_n,
+            "coord_inbox": coord_inbox,
             "columns": columns_json,
             "cards": card_summaries,
             "overlaps": overlaps,
@@ -2950,6 +3643,7 @@ impl BoardStore {
                 "gate": gate_n,
                 "done": done_n,
                 "needs_human": needs_human_n,
+                "pending_asks": pending_asks_n,
             },
             "machine": machine::summary_json(&machine_cfg),
         }))
@@ -2979,6 +3673,7 @@ impl BoardStore {
         let mut gate_n = 0usize;
         let mut done_n = 0usize;
         let mut needs_human_n = 0usize;
+        let mut pending_asks_n = 0usize;
 
         let full_cards: Vec<Value> = cards
             .iter()
@@ -2998,11 +3693,22 @@ impl BoardStore {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                if !is_done && (is_gate || active_hold.is_some() || card.stale_evidence) {
-                    needs_human_n += 1;
-                }
                 let pending_decisions =
                     card.decisions.iter().filter(|d| d.picked.is_none()).count();
+                let card_pending_asks = card
+                    .asks
+                    .iter()
+                    .filter(|a| a.answered_at_ms.is_none())
+                    .count();
+                pending_asks_n += card_pending_asks;
+                if !is_done
+                    && (is_gate
+                        || active_hold.is_some()
+                        || card.stale_evidence
+                        || pending_decisions > 0)
+                {
+                    needs_human_n += 1;
+                }
                 let checks_ok = card.evidence.iter().filter(|e| e.ok).count();
                 let mut val = serde_json::to_value(card).unwrap_or_else(|_| json!({}));
                 if let Some(obj) = val.as_object_mut() {
@@ -3011,6 +3717,8 @@ impl BoardStore {
                         "brief_first".into(),
                         json!(card.brief.first().cloned().unwrap_or_default()),
                     );
+                    obj.insert("asks".into(), json!(card.asks));
+                    obj.insert("pending_asks".into(), json!(card_pending_asks));
                     obj.insert("pending_decisions".into(), json!(pending_decisions));
                     obj.insert("checks_ok".into(), json!(checks_ok));
                     obj.insert("checks_total".into(), json!(card.evidence.len()));
@@ -3047,6 +3755,10 @@ impl BoardStore {
             })
             .collect();
 
+        let orch_mode = effective_orchestration_mode(&manifest);
+        let coord_tool = effective_coordinator_tool(&manifest);
+        let coord_inbox = load_coord_inbox(&root);
+
         Ok(json!({
             "manifest": {
                 "id": manifest.id,
@@ -3062,6 +3774,9 @@ impl BoardStore {
                 "state_repo": manifest.state_repo.as_deref().map(machine::redact_repo_url),
                 "sync_enabled": manifest.sync_enabled,
                 "autopilot": manifest.autopilot,
+                "orchestration_mode": orch_mode,
+                "coordinator_terminal": manifest.coordinator_terminal,
+                "coordinator_tool": coord_tool,
                 "autopilot_tool": manifest.autopilot_tool,
                 "autopilot_review_tool": manifest.autopilot_review_tool,
                 "autopilot_timeout_mins": manifest.autopilot_timeout_mins,
@@ -3075,6 +3790,11 @@ impl BoardStore {
                 "is_demo": is_under_demo_root(&root),
             },
             "project_key": project_key,
+            "orchestration_mode": orch_mode,
+            "coordinator_terminal": manifest.coordinator_terminal,
+            "coordinator_tool": coord_tool,
+            "pending_asks": pending_asks_n,
+            "coord_inbox": coord_inbox,
             "columns": columns_json,
             "cards": full_cards,
             "overlaps": overlaps,
@@ -3086,6 +3806,7 @@ impl BoardStore {
                 "gate": gate_n,
                 "done": done_n,
                 "needs_human": needs_human_n,
+                "pending_asks": pending_asks_n,
             },
             "machine": machine::summary_json(&machine_cfg),
         }))
@@ -3618,7 +4339,12 @@ impl BoardStore {
                     }));
                 }
 
-                if !is_done && (is_gate || active_hold.is_some() || card.stale_evidence) {
+                if !is_done
+                    && (is_gate
+                        || active_hold.is_some()
+                        || card.stale_evidence
+                        || pending_decisions > 0)
+                {
                     let needs_kind = if pending_decisions > 0 {
                         "decide"
                     } else if active_hold.is_some() || card.stale_evidence {
@@ -3702,6 +4428,14 @@ impl BoardStore {
                 online: true,
             };
 
+            let orch_mode = effective_orchestration_mode(&manifest);
+            let coord_tool = effective_coordinator_tool(&manifest);
+            let pending_asks: usize = cards
+                .iter()
+                .map(|c| c.asks.iter().filter(|a| a.answered_at_ms.is_none()).count())
+                .sum();
+            let coord_inbox = load_coord_inbox(&root);
+
             let ws_val = json!({
                 "id": manifest.id,
                 "name": manifest.name,
@@ -3718,6 +4452,11 @@ impl BoardStore {
                 "state_repo": manifest.state_repo.as_deref().map(machine::redact_repo_url),
                 "sync_enabled": manifest.sync_enabled,
                 "autopilot": manifest.autopilot,
+                "orchestration_mode": orch_mode,
+                "coordinator_terminal": manifest.coordinator_terminal,
+                "coordinator_tool": coord_tool,
+                "pending_asks": pending_asks,
+                "coord_inbox": coord_inbox,
                 "autopilot_tool": manifest.autopilot_tool,
                 "autopilot_review_tool": manifest.autopilot_review_tool,
                 "autopilot_timeout_mins": manifest.autopilot_timeout_mins,
@@ -4464,6 +5203,15 @@ pub fn stage_screenshot_asset(ws_root: &Path, raw_path: &str) -> Option<String> 
 
 fn card_to_view_json(ws_root: &Path, card: &Card) -> Value {
     let mut val = serde_json::to_value(card).unwrap_or_else(|_| json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("asks".into(), json!(card.asks));
+        let pending_asks = card
+            .asks
+            .iter()
+            .filter(|a| a.answered_at_ms.is_none())
+            .count();
+        obj.insert("pending_asks".into(), json!(pending_asks));
+    }
     if let Some(arr) = val.get_mut("screenshots").and_then(Value::as_array_mut) {
         for (shot_val, shot) in arr.iter_mut().zip(card.screenshots.iter()) {
             if let Some(asset) = stage_screenshot_asset(ws_root, &shot.path)
@@ -4474,6 +5222,84 @@ fn card_to_view_json(ws_root: &Path, card: &Card) -> Value {
         }
     }
     val
+}
+
+pub(crate) fn has_active_hold(card: &Card) -> bool {
+    card.hold_reason
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
+
+fn find_card_worker_terminal(card: &Card) -> Option<String> {
+    card.tracks
+        .iter()
+        .rev()
+        .find(|t| matches!(t.status.as_str(), "active" | "reported"))
+        .and_then(|t| t.terminal.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            card.tracks.iter().rev().find_map(|t| {
+                t.terminal
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+        })
+        .map(str::to_string)
+}
+
+const COORD_INBOX_MAX_EVENTS: usize = 60;
+
+fn coord_inbox_path(root: &Path) -> PathBuf {
+    root.join(".flightdeck/coord-inbox.json")
+}
+
+pub(crate) fn load_coord_inbox(root: &Path) -> Vec<CoordEvent> {
+    std::fs::read_to_string(coord_inbox_path(root))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<CoordEvent>>(&text).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn append_coord_event(
+    root: &Path,
+    kind: &str,
+    card_id: &str,
+    summary: String,
+    from_terminal: Option<String>,
+    ask_id: Option<String>,
+    now_ms: u64,
+) -> Result<CoordEvent, String> {
+    let path = coord_inbox_path(root);
+    let mut events = load_coord_inbox(root);
+    let next_num = events
+        .iter()
+        .filter_map(|e| e.id.strip_prefix("ev-").and_then(|n| n.parse::<u64>().ok()))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let event = CoordEvent {
+        id: format!("ev-{next_num}"),
+        kind: kind.to_string(),
+        card_id: card_id.to_string(),
+        summary,
+        from_terminal,
+        ask_id,
+        created_at_ms: now_ms,
+        delivered_at_ms: None,
+    };
+    events.push(event.clone());
+    while events.len() > COORD_INBOX_MAX_EVENTS {
+        if let Some(pos) = events.iter().position(|e| e.delivered_at_ms.is_some()) {
+            events.remove(pos);
+        } else {
+            events.remove(0);
+        }
+    }
+    write_typed_json(&path, &events)?;
+    Ok(event)
 }
 
 pub(crate) fn prefix_for_manifest(manifest: &ProjectManifest) -> String {
@@ -5094,10 +5920,21 @@ fn build_agent_prompt(manifest: &ProjectManifest, col: &ColumnDef, card: &Card) 
         "Flightdeck CLI: use `flightdeck board context {}` to inspect this workspace (human gates require human approval).",
         manifest.id
     ));
-    lines.push(format!(
-        "When finished, report your verdict and 3-line PO summary:\n  flightdeck board report {} {} --verdict pass|fail --sha <commit-sha> --changed \"<what changed>\" --verified \"<how verified>\" --risk \"<residual risk>\"",
-        manifest.id, card.id
-    ));
+    if effective_orchestration_mode(manifest) == OrchestrationMode::Coordinator {
+        lines.push(format!(
+            "If blocked or ambiguous: run `flightdeck board ask {} {} \"<question>\"` and stop your turn to wait for the reply.",
+            manifest.id, card.id
+        ));
+        lines.push(format!(
+            "When done: run `flightdeck board report {} {} --verdict pass|fail --sha <sha> --changed \"<1 line>\" --verified \"<1 line>\" --risk \"<1 line>\"`.",
+            manifest.id, card.id
+        ));
+    } else {
+        lines.push(format!(
+            "When finished, report your verdict and 3-line PO summary:\n  flightdeck board report {} {} --verdict pass|fail --sha <commit-sha> --changed \"<what changed>\" --verified \"<how verified>\" --risk \"<residual risk>\"",
+            manifest.id, card.id
+        ));
+    }
     lines.join("\n")
 }
 
@@ -8196,6 +9033,195 @@ mod tests {
                 )
                 .is_ok()
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn orchestration_mode_compat_guardrails_terminal_validation_and_inbox_cap() {
+        assert_eq!(
+            OrchestrationMode::parse("observer").unwrap(),
+            OrchestrationMode::Observer
+        );
+        assert_eq!(
+            OrchestrationMode::parse("Coordinator").unwrap(),
+            OrchestrationMode::Coordinator
+        );
+        assert_eq!(
+            OrchestrationMode::parse("AUTOPILOT").unwrap(),
+            OrchestrationMode::Autopilot
+        );
+        assert_eq!(OrchestrationMode::Observer.as_str(), "observer");
+        assert_eq!(OrchestrationMode::Coordinator.as_str(), "coordinator");
+        assert_eq!(OrchestrationMode::Autopilot.as_str(), "autopilot");
+        assert!(OrchestrationMode::parse("invalid").is_err());
+
+        assert_eq!(validate_terminal_addr("t112").unwrap(), "t112");
+        assert_eq!(
+            validate_terminal_addr("nhons-macbook-pro/t112").unwrap(),
+            "nhons-macbook-pro/t112"
+        );
+        assert!(validate_terminal_addr("").is_err());
+        assert!(validate_terminal_addr("-evil").is_err());
+        assert!(validate_terminal_addr("box/-t1").is_err());
+        assert!(validate_terminal_addr("a/b/c").is_err());
+        assert!(validate_terminal_addr("t1; rm -rf /").is_err());
+        assert!(validate_terminal_addr("../t1").is_err());
+
+        let root = temp_dir("orch-modes");
+        let ws_dir = root.join("shop");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let store = BoardStore::new(
+            root.join("workspaces.json"),
+            root.join("machine.json"),
+            Arc::new(|| {}),
+        );
+        store
+            .init_and_register(&ws_dir, "shared-trunk", Some("Shop"), Some("Personal"))
+            .unwrap();
+
+        let mut legacy_manifest = load_manifest(&ws_dir).unwrap();
+        assert_eq!(
+            effective_orchestration_mode(&legacy_manifest),
+            OrchestrationMode::Observer
+        );
+        legacy_manifest.autopilot = true;
+        legacy_manifest.orchestration_mode = None;
+        assert_eq!(
+            effective_orchestration_mode(&legacy_manifest),
+            OrchestrationMode::Autopilot
+        );
+
+        assert!(
+            store
+                .set_orchestration_mode("shop", OrchestrationMode::Coordinator, None, Actor::Agent)
+                .is_err()
+        );
+        assert!(
+            store
+                .set_orchestration_mode("shop", OrchestrationMode::Observer, None, Actor::Agent)
+                .is_err()
+        );
+        assert!(
+            store
+                .patch_project(
+                    "shop",
+                    ProjectPatch {
+                        coordinator_terminal: Some(Some("t112".into())),
+                        ..Default::default()
+                    },
+                    false,
+                    Actor::Agent,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .patch_project(
+                    "shop",
+                    ProjectPatch {
+                        coordinator_tool: Some(Some("codex".into())),
+                        ..Default::default()
+                    },
+                    false,
+                    Actor::Agent,
+                )
+                .is_err()
+        );
+        assert!(store.set_autopilot("shop", true, Actor::Agent).is_err());
+
+        let m_auto = store.set_autopilot("shop", true, Actor::Human).unwrap();
+        assert!(m_auto.autopilot);
+        assert_eq!(
+            effective_orchestration_mode(&m_auto),
+            OrchestrationMode::Autopilot
+        );
+
+        assert!(
+            store
+                .set_orchestration_mode(
+                    "shop",
+                    OrchestrationMode::Coordinator,
+                    Some(Some("-bad-term".into())),
+                    Actor::Human,
+                )
+                .is_err()
+        );
+        let m_coord = store
+            .set_orchestration_mode(
+                "shop",
+                OrchestrationMode::Coordinator,
+                Some(Some("nhons-macbook-pro/t112".into())),
+                Actor::Human,
+            )
+            .unwrap();
+        assert!(m_coord.autopilot);
+        assert_eq!(
+            effective_orchestration_mode(&m_coord),
+            OrchestrationMode::Coordinator
+        );
+        assert_eq!(
+            m_coord.coordinator_terminal.as_deref(),
+            Some("nhons-macbook-pro/t112")
+        );
+
+        let m_off = store.set_autopilot("shop", false, Actor::Human).unwrap();
+        assert!(!m_off.autopilot);
+        assert_eq!(
+            effective_orchestration_mode(&m_off),
+            OrchestrationMode::Observer
+        );
+
+        let m_back = store.set_autopilot("shop", true, Actor::Human).unwrap();
+        assert!(m_back.autopilot);
+        assert_eq!(
+            effective_orchestration_mode(&m_back),
+            OrchestrationMode::Coordinator
+        );
+
+        let card = store
+            .create_card("shop", Some("FD-1"), "Add checkout", None, vec![], None)
+            .unwrap();
+        let board = load_board(&ws_dir).unwrap();
+        let prompt = build_agent_prompt(&m_back, &board.columns[1], &card);
+        assert!(prompt.contains("flightdeck board ask shop FD-1"));
+        assert!(prompt.contains("flightdeck board report shop FD-1"));
+
+        for i in 1..=65 {
+            append_coord_event(
+                &ws_dir,
+                "worker_done",
+                "FD-1",
+                format!("event {i}"),
+                None,
+                None,
+                1000 + i,
+            )
+            .unwrap();
+        }
+        let inbox = store.list_coord_inbox("shop").unwrap();
+        assert_eq!(inbox.len(), 60);
+        assert_eq!(inbox.last().unwrap().summary, "event 65");
+
+        let view = store.view_json();
+        let ws_v = &view["workspaces"][0];
+        assert_eq!(ws_v["orchestration_mode"], "coordinator");
+        assert_eq!(ws_v["coordinator_terminal"], "nhons-macbook-pro/t112");
+        assert_eq!(ws_v["coordinator_tool"], "claude");
+        assert_eq!(ws_v["pending_asks"], 0);
+        assert_eq!(ws_v["coord_inbox"].as_array().unwrap().len(), 60);
+        assert!(ws_v["cards"][0]["asks"].is_array());
+
+        let ctx = store.workspace_context_json("shop").unwrap();
+        assert_eq!(ctx["orchestration_mode"], "coordinator");
+        assert_eq!(ctx["manifest"]["orchestration_mode"], "coordinator");
+        assert_eq!(ctx["coordinator_tool"], "claude");
+        assert_eq!(ctx["coord_inbox"].as_array().unwrap().len(), 60);
+
+        let exp = store.export_workspace_json("shop").unwrap();
+        assert_eq!(exp["orchestration_mode"], "coordinator");
+        assert_eq!(exp["coordinator_terminal"], "nhons-macbook-pro/t112");
+        assert!(exp["cards"][0]["asks"].is_array());
 
         let _ = std::fs::remove_dir_all(&root);
     }

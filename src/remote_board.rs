@@ -119,6 +119,7 @@ fn normalize_remote_card(raw: &Value) -> Value {
         "evidence",
         "screenshots",
         "decisions",
+        "asks",
         "brief",
         "steps",
     ] {
@@ -171,6 +172,15 @@ fn normalize_remote_card(raw: &Value) -> Value {
             .filter(|d| d.get("picked").is_none_or(Value::is_null))
             .count();
         obj.insert("pending_decisions".into(), json!(pending));
+    }
+    if !obj.get("pending_asks").is_some_and(Value::is_u64)
+        && let Some(asks) = obj.get("asks").and_then(Value::as_array)
+    {
+        let pending = asks
+            .iter()
+            .filter(|a| a.get("answered_at_ms").is_none_or(Value::is_null))
+            .count();
+        obj.insert("pending_asks".into(), json!(pending));
     }
     if (!obj.get("checks_ok").is_some_and(Value::is_u64)
         || !obj.get("checks_total").is_some_and(Value::is_u64))
@@ -252,6 +262,11 @@ pub(crate) fn workspace_view_from_snapshot(
             "max_attempts": 3,
             "state_repo": Value::Null,
             "autopilot": false,
+            "orchestration_mode": "observer",
+            "coordinator_terminal": Value::Null,
+            "coordinator_tool": "claude",
+            "pending_asks": 0,
+            "coord_inbox": [],
             "autopilot_tool": "agy",
             "autopilot_review_tool": "claude",
             "autopilot_timeout_mins": 25,
@@ -339,7 +354,8 @@ pub(crate) fn workspace_view_from_snapshot(
                 "brief_first": card["brief_first"].as_str().unwrap_or(""),
             }));
         }
-        if !is_done && (is_gate || active_hold.is_some() || stale_evidence) {
+        if !is_done && (is_gate || active_hold.is_some() || stale_evidence || pending_decisions > 0)
+        {
             let needs_kind = if pending_decisions > 0 {
                 "decide"
             } else if active_hold.is_some() || stale_evidence {
@@ -372,6 +388,34 @@ pub(crate) fn workspace_view_from_snapshot(
         .as_str()
         .map(machine::redact_repo_url)
         .filter(|s| !s.is_empty());
+    let autopilot_flag = manifest["autopilot"].as_bool().unwrap_or(false);
+    let orch_mode = manifest["orchestration_mode"]
+        .as_str()
+        .or_else(|| ctx["orchestration_mode"].as_str())
+        .map(str::trim)
+        .filter(|s| matches!(*s, "observer" | "coordinator" | "autopilot"))
+        .unwrap_or(if autopilot_flag {
+            "autopilot"
+        } else {
+            "observer"
+        });
+    let coordinator_terminal = manifest
+        .get("coordinator_terminal")
+        .filter(|v| !v.is_null())
+        .or_else(|| ctx.get("coordinator_terminal").filter(|v| !v.is_null()))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let coordinator_tool = manifest["coordinator_tool"]
+        .as_str()
+        .or_else(|| ctx["coordinator_tool"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("claude");
+    let pending_asks: usize = cards
+        .iter()
+        .map(|c| c["pending_asks"].as_u64().unwrap_or(0) as usize)
+        .sum();
+    let coord_inbox = ctx["coord_inbox"].as_array().cloned().unwrap_or_default();
     let ws = json!({
         "id": entry.id,
         "name": name,
@@ -387,7 +431,12 @@ pub(crate) fn workspace_view_from_snapshot(
         "max_attempts": manifest["max_attempts"].as_u64().unwrap_or(3),
         "state_repo": redacted_state_repo,
         "sync_enabled": manifest["sync_enabled"].as_bool().unwrap_or(false),
-        "autopilot": manifest["autopilot"].as_bool().unwrap_or(false),
+        "autopilot": autopilot_flag,
+        "orchestration_mode": orch_mode,
+        "coordinator_terminal": coordinator_terminal,
+        "coordinator_tool": coordinator_tool,
+        "pending_asks": pending_asks,
+        "coord_inbox": coord_inbox,
         "autopilot_tool": manifest["autopilot_tool"].as_str().unwrap_or("agy"),
         "autopilot_review_tool": manifest["autopilot_review_tool"].as_str().unwrap_or("claude"),
         "autopilot_timeout_mins": manifest["autopilot_timeout_mins"].as_u64().unwrap_or(25),
@@ -723,8 +772,14 @@ mod tests {
                     "id": "shopms",
                     "name": "ShopMS",
                     "group": "Personal",
-                    "project_key": "github.com/thanhnhoncntt/shopms"
+                    "project_key": "github.com/thanhnhoncntt/shopms",
+                    "orchestration_mode": "coordinator",
+                    "coordinator_terminal": "nhons-macbook-pro/t112",
+                    "coordinator_tool": "claude"
                 },
+                "coord_inbox": [
+                    {"id": "ev-1", "kind": "worker_ask", "card_id": "FD-9", "summary": "Need spec", "created_at_ms": 10}
+                ],
                 "columns": [
                     {"id": "gate", "name": "Gate", "kind": "gate", "approve_label": "Ship"}
                 ],
@@ -737,6 +792,7 @@ mod tests {
                         "steps": [{"name": "Verify", "status": "ok", "summary": "All green", "dur": "3m", "log": "ok"}],
                         "evidence": [{"text": "pytest 10/10", "ok": true}],
                         "decisions": [{"id": "D1", "title": "Mode", "options": [{"title": "A", "desc": ""}], "picked": null}],
+                        "asks": [{"id": "ask-1", "question": "Need spec", "created_at_ms": 10}],
                         "tracks": [{"label": "api", "status": "review", "repo": "api", "branch": "fd/9", "worktree": "", "pr": "#99"}],
                         "screenshots": [{"label": "UI", "path": ".flightdeck/e/ui.png", "caption": "Done"}]
                     }
@@ -748,7 +804,14 @@ mod tests {
 
         let (ws, gates, needs) = workspace_view_from_snapshot(&entry, Some(&snap));
         assert_eq!(ws["project_key"], "github.com/thanhnhoncntt/shopms");
+        assert_eq!(ws["orchestration_mode"], "coordinator");
+        assert_eq!(ws["coordinator_terminal"], "nhons-macbook-pro/t112");
+        assert_eq!(ws["coordinator_tool"], "claude");
+        assert_eq!(ws["pending_asks"], 1);
+        assert_eq!(ws["coord_inbox"].as_array().unwrap().len(), 1);
         let card = &ws["cards"][0];
+        assert_eq!(card["asks"].as_array().unwrap().len(), 1);
+        assert_eq!(card["pending_asks"], 1);
         assert_eq!(card["body"], "First line\nSecond line");
         assert_eq!(card["brief"][0], "First line");
         assert_eq!(card["brief"][1], "Second line");

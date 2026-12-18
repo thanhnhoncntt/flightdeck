@@ -381,7 +381,8 @@ export default class BellPopover {
     const isApproval = item.kind === "approval" && item.ask?.choices?.length;
     const isBoardGate = item.source === "board" && item.kind === "approval";
     const needsDecision = isBoardGate && (item.pendingDecisions ?? 0) > 0;
-    const canQuickApprove = isBoardGate && !item.staleEvidence && !item.holdReason && !needsDecision;
+    const needsAnswer = isBoardGate && Boolean(item.askId);
+    const canQuickApprove = isBoardGate && !needsAnswer && !item.staleEvidence && !item.holdReason && !needsDecision;
     const busy = this.busyKey === item.key;
 
     const ws = item.workspaceId ? workspaces.find((w) => w.id === item.workspaceId) : null;
@@ -525,8 +526,8 @@ export default class BellPopover {
             .when(!canQuickApprove, (h) =>
               h.child(
                 Tag(
-                  needsDecision ? "Decision" : item.holdReason ? "On hold" : "Outdated",
-                  { tone: needsDecision ? "blue" : item.holdReason ? "red" : "amber" },
+                  needsAnswer ? "Question" : needsDecision ? "Decision" : item.holdReason ? "On hold" : "Outdated",
+                  { tone: needsAnswer || needsDecision ? "blue" : item.holdReason ? "red" : "amber" },
                   k,
                 ),
               ),
@@ -535,9 +536,10 @@ export default class BellPopover {
               Button(
                 `bell-board-open-${mutedOutOfFocus ? "m-" : ""}${item.key}`,
                 {
-                  label: "Open",
+                  label: needsAnswer ? "Reply" : "Open",
                   variant: "ghost",
                   size: "sm",
+                  tooltip: needsAnswer ? item.question || null : null,
                   onClick: (_e, cx) => this.jumpTo(item, cx),
                 },
                 k,

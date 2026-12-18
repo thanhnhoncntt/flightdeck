@@ -14,8 +14,9 @@ use serde_json::{Value, json};
 
 use super::{
     BoardConfig, BoardStore, Card, CardStep, ColumnDef, DecisionGate, EvidenceBadge, ExecTrack,
-    ProjectManifest, ScreenshotRef, SyncStateInfo, effective_project_key, fnv1a_64, load_board,
-    load_manifest, next_card_id, remote_board, safe_card_filename, write_card, write_typed_json,
+    PendingAsk, ProjectManifest, ScreenshotRef, SyncStateInfo, effective_project_key, fnv1a_64,
+    load_board, load_manifest, next_card_id, remote_board, safe_card_filename, write_card,
+    write_typed_json,
 };
 use crate::board_ops;
 use crate::machine::{self, AuthProfile, MachineConfig};
@@ -631,6 +632,7 @@ fn cards_semantically_equal(a: &Card, b: &Card) -> bool {
         && a.evidence == b.evidence
         && a.screenshots == b.screenshots
         && a.decisions == b.decisions
+        && a.asks == b.asks
         && a.brief == b.brief
         && a.steps == b.steps
         && a.external_ref == b.external_ref
@@ -669,6 +671,9 @@ fn manifest_synced_fields_equal(a: &ProjectManifest, b: &ProjectManifest) -> boo
         && a.repos == b.repos
         && a.max_attempts == b.max_attempts
         && a.autopilot == b.autopilot
+        && a.orchestration_mode == b.orchestration_mode
+        && a.coordinator_terminal == b.coordinator_terminal
+        && a.coordinator_tool == b.coordinator_tool
         && a.autopilot_tool == b.autopilot_tool
         && a.autopilot_review_tool == b.autopilot_review_tool
         && a.autopilot_timeout_mins == b.autopilot_timeout_mins
@@ -695,6 +700,9 @@ fn apply_synced_manifest_fields(local: &mut ProjectManifest, remote: &ProjectMan
     }
     local.max_attempts = remote.max_attempts;
     local.autopilot = remote.autopilot;
+    local.orchestration_mode = remote.orchestration_mode;
+    local.coordinator_terminal = remote.coordinator_terminal.clone();
+    local.coordinator_tool = remote.coordinator_tool.clone();
     local.autopilot_tool = remote.autopilot_tool.clone();
     local.autopilot_review_tool = remote.autopilot_review_tool.clone();
     local.autopilot_timeout_mins = remote.autopilot_timeout_mins;
@@ -1116,6 +1124,99 @@ fn merge_decisions(
     out
 }
 
+fn merge_asks(
+    base: Option<&[PendingAsk]>,
+    local: &[PendingAsk],
+    remote: &[PendingAsk],
+    local_wins_tie: bool,
+) -> Vec<PendingAsk> {
+    if local == remote {
+        return local.to_vec();
+    }
+    if let Some(b) = base {
+        if local == b {
+            return remote.to_vec();
+        }
+        if remote == b {
+            return local.to_vec();
+        }
+    }
+    let mut base_map: BTreeMap<&str, &PendingAsk> = BTreeMap::new();
+    if let Some(b) = base {
+        for a in b {
+            base_map.insert(a.id.as_str(), a);
+        }
+    }
+    let local_map: BTreeMap<&str, &PendingAsk> = local.iter().map(|a| (a.id.as_str(), a)).collect();
+    let remote_map: BTreeMap<&str, &PendingAsk> =
+        remote.iter().map(|a| (a.id.as_str(), a)).collect();
+
+    let mut keys: Vec<&str> = Vec::new();
+    for a in remote.iter().chain(local.iter()) {
+        if !keys.contains(&a.id.as_str()) {
+            keys.push(a.id.as_str());
+        }
+    }
+
+    let mut out = Vec::new();
+    for k in keys {
+        let ba = base_map.get(k).copied();
+        match (local_map.get(k).copied(), remote_map.get(k).copied()) {
+            (Some(la), Some(ra)) => {
+                let (answer, answered_at_ms) = match (la.answered_at_ms, ra.answered_at_ms) {
+                    (Some(ts), None) => (la.answer.clone(), Some(ts)),
+                    (None, Some(ts)) => (ra.answer.clone(), Some(ts)),
+                    _ => (
+                        pick_opt_scalar(
+                            ba.map(|b| &b.answer),
+                            &la.answer,
+                            &ra.answer,
+                            local_wins_tie,
+                        ),
+                        pick_opt_scalar(
+                            ba.map(|b| &b.answered_at_ms),
+                            &la.answered_at_ms,
+                            &ra.answered_at_ms,
+                            local_wins_tie,
+                        ),
+                    ),
+                };
+                out.push(PendingAsk {
+                    id: la.id.clone(),
+                    from_terminal: pick_opt_scalar(
+                        ba.map(|b| &b.from_terminal),
+                        &la.from_terminal,
+                        &ra.from_terminal,
+                        local_wins_tie,
+                    ),
+                    question: pick_scalar(
+                        ba.map(|b| &b.question),
+                        &la.question,
+                        &ra.question,
+                        local_wins_tie,
+                    ),
+                    created_at_ms: la.created_at_ms.min(ra.created_at_ms),
+                    answered_at_ms,
+                    answer,
+                    escalated_to_po: la.escalated_to_po || ra.escalated_to_po,
+                });
+            }
+            (Some(la), None) => {
+                if ba.is_none_or(|b| b != la) {
+                    out.push(la.clone());
+                }
+            }
+            (None, Some(ra)) => {
+                if ba.is_none_or(|b| b != ra) {
+                    out.push(ra.clone());
+                }
+            }
+            (None, None) => {}
+        }
+    }
+    out
+}
+
 fn merge_cards_3way(
     base: Option<&Card>,
     local: &Card,
@@ -1218,6 +1319,12 @@ fn merge_cards_3way(
             base.map(|b| b.decisions.as_slice()),
             &local.decisions,
             &remote.decisions,
+            local_wins_tie,
+        ),
+        asks: merge_asks(
+            base.map(|b| b.asks.as_slice()),
+            &local.asks,
+            &remote.asks,
             local_wins_tie,
         ),
         brief: merge_string_vec(
@@ -2668,6 +2775,84 @@ mod tests {
         assert_eq!(all[0].workspace_id, "alpha");
 
         drop(_guard);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn three_way_merge_preserves_card_asks_and_orchestration_mode() {
+        let base_ask = PendingAsk {
+            id: "ask-1".into(),
+            from_terminal: Some("t10".into()),
+            question: "Use SQLite or Postgres?".into(),
+            created_at_ms: 1000,
+            answered_at_ms: None,
+            answer: None,
+            escalated_to_po: false,
+        };
+        let base = Card {
+            id: "FD-9".into(),
+            title: "Original title".into(),
+            col: "active".into(),
+            asks: vec![base_ask.clone()],
+            ..Card::default()
+        };
+        let mut local = base.clone();
+        local.title = "Updated title locally".into();
+
+        let mut remote = base.clone();
+        remote.asks[0].answer = Some("Use Postgres".into());
+        remote.asks[0].answered_at_ms = Some(2000);
+        remote.asks[0].escalated_to_po = true;
+        remote.asks.push(PendingAsk {
+            id: "ask-2".into(),
+            from_terminal: Some("t10".into()),
+            question: "Need migration script?".into(),
+            created_at_ms: 2100,
+            answered_at_ms: None,
+            answer: None,
+            escalated_to_po: false,
+        });
+
+        let merged = merge_cards_3way(Some(&base), &local, &remote, true, 3000);
+        assert_eq!(merged.title, "Updated title locally");
+        assert_eq!(merged.asks.len(), 2);
+        assert_eq!(merged.asks[0].id, "ask-1");
+        assert_eq!(merged.asks[0].answer.as_deref(), Some("Use Postgres"));
+        assert_eq!(merged.asks[0].answered_at_ms, Some(2000));
+        assert!(merged.asks[0].escalated_to_po);
+        assert_eq!(merged.asks[1].id, "ask-2");
+
+        let root = temp_dir("sync-orch-mode");
+        let ws_dir = root.join("shop");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        let store = BoardStore::new(
+            root.join("workspaces.json"),
+            root.join("machine.json"),
+            Arc::new(|| {}),
+        );
+        store
+            .init_and_register(&ws_dir, "simple", Some("Shop"), Some("Personal"))
+            .unwrap();
+        let mut local_m = load_manifest(&ws_dir).unwrap();
+        let mut remote_m = local_m.clone();
+        remote_m.orchestration_mode = Some(crate::board::OrchestrationMode::Coordinator);
+        remote_m.autopilot = true;
+        remote_m.coordinator_terminal = Some("nhons-macbook-pro/t112".into());
+        remote_m.coordinator_tool = Some("codex".into());
+
+        assert!(!manifest_synced_fields_equal(&local_m, &remote_m));
+        apply_synced_manifest_fields(&mut local_m, &remote_m);
+        assert!(manifest_synced_fields_equal(&local_m, &remote_m));
+        assert_eq!(
+            local_m.orchestration_mode,
+            Some(crate::board::OrchestrationMode::Coordinator)
+        );
+        assert_eq!(
+            local_m.coordinator_terminal.as_deref(),
+            Some("nhons-macbook-pro/t112")
+        );
+        assert_eq!(local_m.coordinator_tool.as_deref(), Some("codex"));
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }
