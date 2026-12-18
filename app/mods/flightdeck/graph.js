@@ -79,7 +79,31 @@ export function Subtree(node, kids, renderKid, k, opts = {}) {
     .child(TreeBranches(kids, renderKid, k, opts));
 }
 
-export function EdgeSlot(label, tone, k, width = GRAPH.edge) {
+// Top-level tree whose root sits on the first row: the root stays visible at the top of tall stacks and its
+// stem meets the trunk exactly at the first child's midpoint (rows stretch; no measured heights).
+export function RootedTree(node, nodeW, kids, renderKid, k, { stem = GRAPH.stem, gutter = GRAPH.gutter, pad = GRAPH.rowPad } = {}) {
+  const list = kids ?? [];
+  if (!list.length) return h_flex().flex_none().items_center().child(node);
+  const count = list.length;
+  return v_flex()
+    .flex_none()
+    .children(
+      list.map((item, idx) =>
+        h_flex()
+          .flex_none()
+          .items_stretch()
+          .child(
+            idx === 0
+              ? h_flex().flex_none().items_center().child(node).child(Stem(k, stem))
+              : div().flex_none().w(nodeW + stem),
+          )
+          .child(Gutter(idx, count, k, gutter))
+          .child(h_flex().flex_none().py(pad).items_center().child(renderKid(item, idx))),
+      ),
+    );
+}
+
+export function EdgeSlot(label, tone, k, width = GRAPH.edge, bg = null) {
   const line = graphLine(k);
   if (!label) return div().flex_none().w(width).h(1).bg(line);
   return h_flex()
@@ -87,7 +111,7 @@ export function EdgeSlot(label, tone, k, width = GRAPH.edge) {
     .w(width)
     .items_center()
     .child(div().flex_none().w(4).h(1).bg(line))
-    .child(div().flex_none().px(4).max_w(width - 12).truncate().text_size(10).text_color(toneColor(tone, k)).child(label))
+    .child(div().flex_none().px(4).max_w(width - 12).truncate().bg(bg ?? k.bg).text_size(10).text_color(toneColor(tone, k)).child(label))
     .child(div().flex_1().min_w(4).h(1).bg(line));
 }
 
@@ -114,7 +138,13 @@ function addrTail(addr) {
   return i >= 0 ? s.slice(i + 1) : s;
 }
 
-export function LeadNode(id, root, { statsLine = "", onClick = null, onFocus = null, onSettings = null, selected = false, quiet = false } = {}, k, s) {
+export function LeadNode(
+  id,
+  root,
+  { statsLine = "", onClick = null, onFocus = null, onSettings = null, selected = false, quiet = false, width = GRAPH.leadW } = {},
+  k,
+  s,
+) {
   const isHub = root?.kind === "hub";
   const live = Boolean(root?.live);
   const border = quiet
@@ -142,7 +172,7 @@ export function LeadNode(id, root, { statsLine = "", onClick = null, onFocus = n
   return v_flex()
     .id(id)
     .flex_none()
-    .w(GRAPH.leadW)
+    .w(width)
     .px(12)
     .py(10)
     .gap(4)
@@ -163,10 +193,17 @@ export function LeadNode(id, root, { statsLine = "", onClick = null, onFocus = n
         .gap(6)
         .items_center()
         .child(isHub ? Icon("layers", { size: 12, color: k.dim }) : StatusDot(live ? root.status : "idle", k, 7))
-        .child(div().flex_none().text_size(TEXT.xs).text_color(live || isHub ? k.muted : k.warning).child(live || isHub ? kindLabel : `${kindLabel} · offline`))
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_size(TEXT.xs)
+            .text_color(live || isHub ? k.muted : k.warning)
+            .child(live || isHub ? kindLabel : `${kindLabel} · offline`),
+        )
         .when(Boolean(root?.unreadEvents), (h) => h.child(Mono(String(root.unreadEvents), { color: k.warning }, k)))
-        .child(div().flex_1())
-        .when(Boolean(root?.machine), (h) => h.child(div().flex_none().max_w(96).overflow_hidden().child(Chip(root.machine, {}, k)))),
+        .when(Boolean(root?.machine), (h) => h.child(Chip(root.machine, {}, k))),
     )
     .child(div().flex_none().truncate().text_size(TEXT.base).font_medium().text_color(k.fg).child(title))
     .when(Boolean(sub), (v) => v.child(div().flex_none().truncate().text_size(TEXT.xs).text_color(k.dim).child(sub)))
@@ -233,7 +270,8 @@ export function CardNode(id, branch, { selected = false, onClick = null } = {}, 
         .max_h(34)
         .overflow_hidden()
         .text_size(TEXT.sm)
-        .line_height(17)
+        .line_height("17px")
+        .whitespace_normal()
         .text_color(branch.isDone ? k.muted : k.fg)
         .child(pres.cleanTitle || branch.card.id),
     )
@@ -500,8 +538,9 @@ export function WorkspaceGraph(graph, h, ui, k, s) {
   );
 
   const canvas = tier1.length
-    ? Subtree(
+    ? RootedTree(
         lead,
+        GRAPH.leadW,
         tier1,
         (item) =>
           item.b

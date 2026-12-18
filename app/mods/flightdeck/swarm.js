@@ -16,9 +16,10 @@ import {
 } from "./theme.js";
 import { buildSwarmTopology, filterSwarmRoots, shortToolName } from "./store.js";
 import { getFocusState, setFocusContext, focusLabelFor, openBoardCard } from "./bridge.js";
-import { LeadNode, WorkerNode, Subtree, GRAPH } from "./graph.js";
+import { LeadNode, WorkerNode, Subtree, RootedTree } from "./graph.js";
 
 const STATUS_LABEL = { blocked: "Needs you", error: "Error", working: "Working", done: "Done", idle: "Idle" };
+const SWARM_ROOT_W = 256;
 
 function flattenTopology(roots) {
   const out = [];
@@ -362,6 +363,7 @@ export default class SwarmView {
         {
           statsLine,
           quiet: true,
+          width: SWARM_ROOT_W,
           selected: sel === r.address,
           onClick: (e, cx) => {
             this.selectedNode = r.address;
@@ -374,7 +376,7 @@ export default class SwarmView {
         k,
         s,
       );
-      return Subtree(node, r.children, renderChild, k);
+      return RootedTree(node, SWARM_ROOT_W, r.children, renderChild, k);
     };
 
     return h_flex()
